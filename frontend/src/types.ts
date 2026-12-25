@@ -1,0 +1,176 @@
+export type LayoutMode = 'dock-left' | 'dock-right' | 'floating';
+export type BackdropStyle = 'normal' | 'clear' | 'opaque' | 'blur' | 'acrylic';
+export type AnimationMode = 'fluid' | 'smooth';
+
+export interface AppConfig {
+  configVersion?: number;
+  layoutMode: LayoutMode;
+  dockWidthPercent: number;
+  floatingX: number;
+  floatingY: number;
+  floatingWidth: number;
+  floatingHeight: number;
+  monitorDeviceName: string;
+  lastDpi: number;
+  alwaysOnTop: boolean;
+  clickThrough: boolean;
+  autoStart: boolean;
+  backdropStyle: BackdropStyle;
+  normalColor: string;
+  clearColor: string;
+  opaqueColor: string;
+  blurColor: string;
+  acrylicColor: string;
+  cornerRadius: number;
+  textShadowIntensity: number;
+  fontSize: number;
+  animationMode: AnimationMode;
+  enableBlurDepth: boolean;
+  enableSpring: boolean;
+  enableScale: boolean;
+  textAlign: 'left' | 'center';
+  showRomaji: boolean;
+  showTranslation: boolean;
+  autoRomajiFallback: boolean;
+  enableOnlineComplement: boolean;
+  globalOffsetMs: number;
+  songOffsetsMs: Record<string, number>;
+}
+
+export interface PlaybackSnapshot {
+  hasSession: boolean;
+  isAppleMusic: boolean;
+  sourceAppId: string;
+  isPlaying: boolean;
+  playbackStatus: string;
+  title: string;
+  artist: string;
+  album: string;
+  albumArtist: string;
+  songKey: string;
+  positionMs: number;
+  durationMs: number;
+  anchorUnixMs: number;
+  coverDataUrl?: string | null;
+}
+
+export interface LyricWordDto {
+  startTime: number;
+  endTime: number;
+  word: string;
+}
+
+export interface LyricLineDto {
+  key: string;
+  startTime: number;
+  endTime: number;
+  original: string;
+  words: LyricWordDto[];
+  romanLyric: string;
+  translatedLyric: string;
+  isBG: boolean;
+  isDuet: boolean;
+}
+
+export interface LyricDocumentDto {
+  songKey: string;
+  primarySource: string;
+  translationSource?: string | null;
+  romajiSource?: string | null;
+  catalogId?: string | null;
+  language?: string | null;
+  hasWordTiming: boolean;
+  hasTranslation: boolean;
+  hasRomaji: boolean;
+  needsRomajiFallback: boolean;
+  lines: LyricLineDto[];
+  statusMessage: string;
+}
+
+export interface LyricSearchCandidate {
+  source: string;
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  hasWordTiming: boolean;
+  hasTranslation: boolean;
+  hasRomaji: boolean;
+  preview?: string | null;
+  extraPayload?: string | null;
+}
+
+export const DEFAULT_CONFIG: AppConfig = {
+  configVersion: 2,
+  layoutMode: 'dock-right',
+  dockWidthPercent: 24,
+  floatingX: 100,
+  floatingY: 80,
+  floatingWidth: 460,
+  floatingHeight: 820,
+  monitorDeviceName: '',
+  lastDpi: 96,
+  alwaysOnTop: true,
+  clickThrough: false,
+  autoStart: false,
+  backdropStyle: 'normal',
+  normalColor: '#CC18181C',
+  clearColor: '#00000000',
+  opaqueColor: '#FF18181C',
+  blurColor: '#5518181E',
+  acrylicColor: '#781A1A22',
+  cornerRadius: 0,
+  textShadowIntensity: 0.75,
+  fontSize: 26,
+  animationMode: 'fluid',
+  enableBlurDepth: true,
+  enableSpring: true,
+  enableScale: true,
+  textAlign: 'left',
+  showRomaji: true,
+  showTranslation: true,
+  autoRomajiFallback: true,
+  enableOnlineComplement: true,
+  globalOffsetMs: 200,
+  songOffsetsMs: {},
+};
+
+export function getActiveArgb(cfg: AppConfig): string {
+  switch (cfg.backdropStyle) {
+    case 'clear': return cfg.clearColor;
+    case 'opaque': return cfg.opaqueColor;
+    case 'blur': return cfg.blurColor;
+    case 'acrylic': return cfg.acrylicColor;
+    default: return cfg.normalColor;
+  }
+}
+
+export function argbHexToRgba(hex: string): { r: number; g: number; b: number; a: number; hexRgb: string; alpha255: number } {
+  const clean = (hex || '#CC18181C').replace('#', '').trim();
+  let a = 204, r = 24, g = 24, b = 28;
+  if (clean.length === 8) {
+    a = parseInt(clean.slice(0, 2), 16);
+    r = parseInt(clean.slice(2, 4), 16);
+    g = parseInt(clean.slice(4, 6), 16);
+    b = parseInt(clean.slice(6, 8), 16);
+  } else if (clean.length === 6) {
+    a = 255;
+    r = parseInt(clean.slice(0, 2), 16);
+    g = parseInt(clean.slice(2, 4), 16);
+    b = parseInt(clean.slice(4, 6), 16);
+  }
+  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0').toUpperCase();
+  return {
+    r, g, b,
+    a: +(a / 255).toFixed(3),
+    alpha255: a,
+    hexRgb: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+  };
+}
+
+export function rgbaToArgbHex(hexRgb: string, alpha255: number): string {
+  const rgb = hexRgb.replace('#', '').padStart(6, '0').slice(0, 6).toUpperCase();
+  const a = Math.max(0, Math.min(255, Math.round(alpha255))).toString(16).padStart(2, '0').toUpperCase();
+  return `#${a}${rgb}`;
+}

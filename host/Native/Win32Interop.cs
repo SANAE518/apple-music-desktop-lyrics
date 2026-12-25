@@ -1,0 +1,342 @@
+using System.Runtime.InteropServices;
+
+namespace AppleMusicLyrics.Native;
+
+public static class Win32Interop
+{
+    public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_LAYERED = 0x00080000;
+    public const int WS_EX_TRANSPARENT = 0x00000020;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_TOPMOST = 0x00000008;
+    public const int WS_EX_NOACTIVATE = 0x08000000;
+
+    public const int WM_NCHITTEST = 0x0084;
+    public const int WM_NCLBUTTONDOWN = 0x00A1;
+    public const int WM_ERASEBKGND = 0x0014;
+    public const int WM_HOTKEY = 0x0312;
+    public const int WM_DPICHANGED = 0x02E0;
+    public const int WM_DISPLAYCHANGE = 0x007E;
+    public const int WM_SETTINGCHANGE = 0x001A;
+
+    public const int HTCAPTION = 2;
+    public const int HTLEFT = 10;
+    public const int HTRIGHT = 11;
+    public const int HTTOP = 12;
+    public const int HTTOPLEFT = 13;
+    public const int HTTOPRIGHT = 14;
+    public const int HTBOTTOM = 15;
+    public const int HTBOTTOMLEFT = 16;
+    public const int HTBOTTOMRIGHT = 17;
+
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_FRAMECHANGED = 0x0020;
+
+    public const uint RDW_INVALIDATE = 0x0001;
+    public const uint RDW_ERASE = 0x0004;
+    public const uint RDW_ALLCHILDREN = 0x0080;
+    public const uint RDW_UPDATENOW = 0x0100;
+    public const uint RDW_FRAME = 0x0400;
+
+    public static readonly IntPtr HWND_TOPMOST = new(-1);
+    public static readonly IntPtr HWND_NOTOPMOST = new(-2);
+
+    // Hotkey modifiers
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_WIN = 0x0008;
+    public const uint MOD_NOREPEAT = 0x4000;
+
+    // DWM attributes
+    public const int DWMWA_NCRENDERING_POLICY = 2;
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWA_BORDER_COLOR = 34;
+    public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
+
+    public const int DWMNCRP_DISABLED = 1;
+    public const int DWMNCRP_ENABLED = 2;
+
+    public const int DWMWCP_DONOTROUND = 1;
+    public const uint DWMWA_COLOR_NONE = 0xFFFFFFFE;
+
+    public const int DWMSBT_NONE = 1;
+
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MARGINS
+    {
+        public int Left;
+        public int Right;
+        public int Top;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+        public int Width => Right - Left;
+        public int Height => Bottom - Top;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct MONITORINFOEX
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string szDevice;
+    }
+
+    public enum AccentState
+    {
+        ACCENT_DISABLED = 0,
+        ACCENT_ENABLE_GRADIENT = 1,
+        ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
+        ACCENT_ENABLE_BLURBEHIND = 3,
+        ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
+        ACCENT_INVALID_STATE = 5
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct AccentPolicy
+    {
+        public AccentState AccentState;
+        public uint AccentFlags;
+        public uint GradientColor; // 0xAABBGGRR
+        public uint AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WindowCompositionAttributeData
+    {
+        public int Attribute;
+        public IntPtr Data;
+        public int SizeOfData;
+    }
+
+    public const int WCA_ACCENT_POLICY = 19;
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref uint attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    [DllImport("gdi32.dll")]
+    public static extern bool PatBlt(IntPtr hdc, int x, int y, int w, int h, uint rop);
+
+    public const uint BLACKNESS = 0x00000042;
+
+    public static (byte A, byte R, byte G, byte B) ParseArgbHex(string hex)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+            return (0xCC, 0x18, 0x18, 0x1C);
+        var s = hex.Trim().TrimStart('#');
+        try
+        {
+            if (s.Length == 8)
+            {
+                return (
+                    Convert.ToByte(s[0..2], 16),
+                    Convert.ToByte(s[2..4], 16),
+                    Convert.ToByte(s[4..6], 16),
+                    Convert.ToByte(s[6..8], 16)
+                );
+            }
+            if (s.Length == 6)
+            {
+                return (
+                    0xFF,
+                    Convert.ToByte(s[0..2], 16),
+                    Convert.ToByte(s[2..4], 16),
+                    Convert.ToByte(s[4..6], 16)
+                );
+            }
+        }
+        catch { }
+        return (0xCC, 0x18, 0x18, 0x1C);
+    }
+
+    public static uint ToAbgr(byte a, byte r, byte g, byte b)
+        => ((uint)a << 24) | ((uint)b << 16) | ((uint)g << 8) | r;
+
+    private static void SetAccentPolicy(IntPtr hwnd, AccentPolicy accent)
+    {
+        int size = Marshal.SizeOf(accent);
+        IntPtr ptr = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(accent, ptr, false);
+            var data = new WindowCompositionAttributeData
+            {
+                Attribute = WCA_ACCENT_POLICY,
+                Data = ptr,
+                SizeOfData = size
+            };
+            SetWindowCompositionAttribute(hwnd, ref data);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
+    /// <summary>
+    /// v1.1 Backdrop Engine:
+    ///   - Strictly disables Win11 rounded corners (DWMWCP_DONOTROUND) and DWM border/shadow in ALL modes.
+    ///   - Explicitly clears Blur/Acrylic DWM composition when entering Clear/Normal/Opaque so zero tint or
+    ///     ghosting lingers over the desktop wallpaper.
+    /// </summary>
+    public static void ApplyBackdrop(IntPtr hwnd, string style, string argbHex)
+    {
+        if (hwnd == IntPtr.Zero) return;
+
+        // 1. Always enforce sharp 90° square corners (no Win11 rounded corners) & zero border
+        int noRound = DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref noRound, sizeof(int));
+
+        uint noBorder = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
+
+        int dark = 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+        // 2. Always reset DWMWA_SYSTEMBACKDROP_TYPE to NONE before configuring AccentPolicy
+        int backdropNone = DWMSBT_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
+
+        // 3. Extend DWM glass sheet into client area so alpha=0 pixels from WebView2 + GDI BLACKNESS are truly transparent
+        //    For Clear mode, keep DWM non-client shadow disabled by using borderless WS_POPUP + margins(-1)
+        var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+        var (a, r, g, b) = ParseArgbHex(argbHex);
+
+        if (style == "blur")
+        {
+            SetAccentPolicy(hwnd, new AccentPolicy
+            {
+                AccentState = AccentState.ACCENT_ENABLE_BLURBEHIND,
+                AccentFlags = 2,
+                GradientColor = ToAbgr(Math.Max((byte)1, a), r, g, b),
+                AnimationId = 0
+            });
+        }
+        else if (style == "acrylic")
+        {
+            SetAccentPolicy(hwnd, new AccentPolicy
+            {
+                AccentState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                AccentFlags = 2,
+                GradientColor = ToAbgr(Math.Max((byte)1, a), r, g, b),
+                AnimationId = 0
+            });
+        }
+        else
+        {
+            // Explicit clear of any residual Blur / Acrylic DWM material:
+            // Transitioning through ACCENT_DISABLED (with zeroed color/flags) + SWP_FRAMECHANGED + DwmFlush
+            // guarantees zero leftover DWM tint or frosted artifacts in Clear / Normal / Opaque modes.
+            SetAccentPolicy(hwnd, new AccentPolicy
+            {
+                AccentState = AccentState.ACCENT_DISABLED,
+                AccentFlags = 0,
+                GradientColor = 0,
+                AnimationId = 0
+            });
+        }
+
+        // Flush DWM frame & trigger clean redraw so transitions between all 5 states are instant & artifact-free
+        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        DwmFlush();
+    }
+
+    public static void SetClickThrough(IntPtr hwnd, bool enable)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        if (enable)
+        {
+            exStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        }
+        else
+        {
+            exStyle &= ~WS_EX_TRANSPARENT;
+            exStyle &= ~WS_EX_LAYERED;
+        }
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle));
+        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+
+    public static void SetTopMost(IntPtr hwnd, bool topMost)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        SetWindowPos(hwnd, topMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    public static MONITORINFOEX GetCurrentMonitorInfo(IntPtr hwnd)
+    {
+        IntPtr mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+        GetMonitorInfo(mon, ref info);
+        return info;
+    }
+}
