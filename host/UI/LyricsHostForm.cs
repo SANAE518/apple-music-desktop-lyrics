@@ -33,6 +33,14 @@ public sealed class LyricsHostForm : Form
     private readonly TrayIconManager _tray;
     private readonly WebView2 _webView;
     private readonly System.Windows.Forms.Timer _saveBoundsDebounce;
+    private readonly System.Windows.Forms.Timer _slideTimer;
+    private readonly System.Diagnostics.Stopwatch _slideWatch = new();
+    private Rectangle _slideStartRect;
+    private Rectangle _slideTargetRect;
+    private int _slideMonCenterX;
+    private string _slideTargetSide = "right";
+    private bool _slideMidpointFlipped;
+    private const double SlideDurationMs = 340.0;
 
     private bool _webReady;
     private bool _applyingLayout;
@@ -75,6 +83,9 @@ public sealed class LyricsHostForm : Form
             _saveBoundsDebounce.Stop();
             SaveFloatingGeometry();
         };
+
+        _slideTimer = new System.Windows.Forms.Timer { Interval = 8 };
+        _slideTimer.Tick += OnSlideAnimationTick;
 
         _tray = new TrayIconManager();
         WireTrayEvents();
@@ -237,6 +248,7 @@ public sealed class LyricsHostForm : Form
                 case "start-drag":
                     if (!_configStore.Current.ClickThrough)
                     {
+                        CancelSlideAnimation();
                         if (_configStore.Current.LayoutMode != "floating")
                         {
                             _configStore.Current.LayoutMode = "floating";
@@ -340,6 +352,7 @@ public sealed class LyricsHostForm : Form
     {
         if (patch.ValueKind != JsonValueKind.Object) return;
         var cfg = _configStore.Current;
+        bool layoutModeChanged = false;
         bool layoutChanged = false;
         bool backdropChanged = false;
         bool topMostChanged = false;
@@ -347,7 +360,7 @@ public sealed class LyricsHostForm : Form
 
         if (patch.TryGetProperty("layoutMode", out var lm) && lm.GetString() is string lms)
         {
-            if (cfg.LayoutMode != lms) { cfg.LayoutMode = lms; layoutChanged = true; }
+            if (cfg.LayoutMode != lms) { cfg.LayoutMode = lms; layoutChanged = true; layoutModeChanged = true; }
         }
         if (patch.TryGetProperty("dockWidthPercent", out var dwp) && dwp.TryGetDouble(out var dwv))
         {
@@ -409,7 +422,7 @@ public sealed class LyricsHostForm : Form
             cfg.EnableOnlineComplement = eoc.GetBoolean();
 
         _configStore.Save();
-        if (layoutChanged) ApplyLayoutGeometry();
+        if (layoutChanged) ApplyLayoutGeometry(animate: layoutModeChanged);
         if (backdropChanged) ApplyBackdropAndCorners();
         if (topMostChanged) Win32Interop.SetTopMost(Handle, cfg.AlwaysOnTop);
         if (clickThroughChanged) Win32Interop.SetClickThrough(Handle, cfg.ClickThrough);
@@ -524,39 +537,137 @@ public sealed class LyricsHostForm : Form
         }, ct);
     }
 
-    // ==================== LAYOUT, DOCKING & BACKDROP ====================
+    // ==================== LAYOUT, DOCKING & SMOOTH SLIDE ANIMATION ====================
 
-    private void ApplyLayoutGeometry()
+    private void ApplyLayoutGeometry(bool animate = false)
     {
+        CancelSlideAnimation();
+        var cfg = _configStore.Current;
+        var screen = FindSavedOrPrimaryScreen(cfg.MonitorDeviceName);
+        var work = screen.WorkingArea; // Uses SystemParametersInfo / MonitorInfo rcWork -> avoids Windows taskbar automatically!
+
+        Rectangle target;
+        string targetSide;
+
+        if (cfg.LayoutMode == "dock-left" || cfg.LayoutMode == "dock-right")
+        {
+            double ratio = Math.Clamp(cfg.DockWidthPercent, 18.0, 35.0) / 100.0;
+            int width = Math.Max(280, (int)Math.Round(work.Width * ratio));
+            int height = work.Height;
+            int x = cfg.LayoutMode == "dock-left" ? work.Left : work.Right - width;
+            int y = work.Top;
+            target = new Rectangle(x, y, width, height);
+            targetSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
+        }
+        else
+        {
+            int w = Math.Clamp(cfg.FloatingWidth, 300, Math.Max(400, work.Width));
+            int h = Math.Clamp(cfg.FloatingHeight, 320, Math.Max(400, work.Height));
+            int x = Math.Clamp(cfg.FloatingX, work.Left - w + 80, work.Right - 80);
+            int y = Math.Clamp(cfg.FloatingY, work.Top, work.Bottom - 80);
+            target = new Rectangle(x, y, w, h);
+            int winCenter = x + w / 2;
+            int monCenter = work.Left + work.Width / 2;
+            targetSide = winCenter >= monCenter ? "right" : "left";
+        }
+
+        // Smooth ease-out slide when switching dock side while already visible on screen
+        bool shouldAnimate = animate
+            && Visible
+            && IsHandleCreated
+            && (Math.Abs(Left - target.X) > 6 || Math.Abs(Top - target.Y) > 6 || Math.Abs(Width - target.Width) > 6);
+
+        if (shouldAnimate)
+        {
+            _applyingLayout = true;
+            _slideStartRect = Bounds;
+            _slideTargetRect = target;
+            _slideMonCenterX = work.Left + work.Width / 2;
+            _slideTargetSide = targetSide;
+            _slideMidpointFlipped = cfg.ScreenSide == targetSide;
+            _slideWatch.Restart();
+            _slideTimer.Start();
+            return;
+        }
+
         _applyingLayout = true;
         try
         {
-            var cfg = _configStore.Current;
-            var screen = FindSavedOrPrimaryScreen(cfg.MonitorDeviceName);
-            var work = screen.WorkingArea; // Uses SystemParametersInfo / MonitorInfo rcWork -> avoids Windows taskbar automatically!
-
-            if (cfg.LayoutMode == "dock-left" || cfg.LayoutMode == "dock-right")
-            {
-                double ratio = Math.Clamp(cfg.DockWidthPercent, 18.0, 35.0) / 100.0;
-                int width = Math.Max(280, (int)Math.Round(work.Width * ratio));
-                int height = work.Height;
-                int x = cfg.LayoutMode == "dock-left" ? work.Left : work.Right - width;
-                int y = work.Top;
-                SetBounds(x, y, width, height);
-                cfg.ScreenSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
-            }
-            else
-            {
-                int w = Math.Clamp(cfg.FloatingWidth, 300, Math.Max(400, work.Width));
-                int h = Math.Clamp(cfg.FloatingHeight, 320, Math.Max(400, work.Height));
-                int x = Math.Clamp(cfg.FloatingX, work.Left - w + 80, work.Right - 80);
-                int y = Math.Clamp(cfg.FloatingY, work.Top, work.Bottom - 80);
-                SetBounds(x, y, w, h);
-                UpdateScreenSideFromBounds();
-            }
+            SetBounds(target.X, target.Y, target.Width, target.Height);
+            cfg.ScreenSide = targetSide;
         }
         finally
         {
+            _applyingLayout = false;
+        }
+    }
+
+    private void OnSlideAnimationTick(object? sender, EventArgs e)
+    {
+        if (IsDisposed || !IsHandleCreated)
+        {
+            CancelSlideAnimation();
+            return;
+        }
+
+        double rawT = Math.Clamp(_slideWatch.Elapsed.TotalMilliseconds / SlideDurationMs, 0.0, 1.0);
+        // Apple-style easeOutQuart: brisk departure, ultra-smooth deceleration onto dock edge
+        double inv = 1.0 - rawT;
+        double ease = 1.0 - inv * inv * inv * inv;
+
+        int curX = (int)Math.Round(_slideStartRect.X + (_slideTargetRect.X - _slideStartRect.X) * ease);
+        int curY = (int)Math.Round(_slideStartRect.Y + (_slideTargetRect.Y - _slideStartRect.Y) * ease);
+        int curW = (int)Math.Round(_slideStartRect.Width + (_slideTargetRect.Width - _slideStartRect.Width) * ease);
+        int curH = (int)Math.Round(_slideStartRect.Height + (_slideTargetRect.Height - _slideStartRect.Height) * ease);
+
+        bool sameSize = _slideStartRect.Width == _slideTargetRect.Width && _slideStartRect.Height == _slideTargetRect.Height;
+        uint flags = Win32Interop.SWP_NOZORDER | Win32Interop.SWP_NOACTIVATE | (sameSize ? Win32Interop.SWP_NOSIZE : 0);
+        Win32Interop.SetWindowPos(Handle, IntPtr.Zero, curX, curY, curW, curH, flags);
+
+        // Flip lyric mirror alignment smoothly right as the window glides across screen center
+        if (!_slideMidpointFlipped)
+        {
+            int curCenterX = curX + curW / 2;
+            bool crossedToRight = _slideTargetSide == "right" && curCenterX >= _slideMonCenterX;
+            bool crossedToLeft = _slideTargetSide == "left" && curCenterX < _slideMonCenterX;
+            if (crossedToRight || crossedToLeft)
+            {
+                _slideMidpointFlipped = true;
+                _configStore.Current.ScreenSide = _slideTargetSide;
+                PushConfigToFrontend();
+            }
+        }
+
+        if (rawT >= 1.0)
+        {
+            _slideTimer.Stop();
+            _slideWatch.Stop();
+            // Ensure exact pixel landing & final ScreenSide sync
+            Win32Interop.SetWindowPos(
+                Handle,
+                IntPtr.Zero,
+                _slideTargetRect.X,
+                _slideTargetRect.Y,
+                _slideTargetRect.Width,
+                _slideTargetRect.Height,
+                Win32Interop.SWP_NOZORDER | Win32Interop.SWP_NOACTIVATE
+            );
+            _applyingLayout = false;
+
+            if (_configStore.Current.ScreenSide != _slideTargetSide)
+            {
+                _configStore.Current.ScreenSide = _slideTargetSide;
+                PushConfigToFrontend();
+            }
+        }
+    }
+
+    private void CancelSlideAnimation()
+    {
+        if (_slideTimer.Enabled)
+        {
+            _slideTimer.Stop();
+            _slideWatch.Stop();
             _applyingLayout = false;
         }
     }
@@ -707,7 +818,7 @@ public sealed class LyricsHostForm : Form
         {
             _configStore.Current.LayoutMode = mode;
             _configStore.Save();
-            ApplyLayoutGeometry();
+            ApplyLayoutGeometry(animate: true);
             _tray.SyncState(_configStore.Current);
             PushConfigToFrontend();
         };
@@ -775,14 +886,14 @@ public sealed class LyricsHostForm : Form
                 case HotkeyDockLeft:
                     _configStore.Current.LayoutMode = "dock-left";
                     _configStore.Save();
-                    ApplyLayoutGeometry();
+                    ApplyLayoutGeometry(animate: true);
                     _tray.SyncState(_configStore.Current);
                     PushConfigToFrontend();
                     return;
                 case HotkeyDockRight:
                     _configStore.Current.LayoutMode = "dock-right";
                     _configStore.Save();
-                    ApplyLayoutGeometry();
+                    ApplyLayoutGeometry(animate: true);
                     _tray.SyncState(_configStore.Current);
                     PushConfigToFrontend();
                     return;
@@ -798,7 +909,7 @@ public sealed class LyricsHostForm : Form
         {
             if (_configStore.Current.LayoutMode != "floating")
             {
-                BeginInvoke(ApplyLayoutGeometry);
+                BeginInvoke(() => ApplyLayoutGeometry(animate: false));
             }
         }
         else if (m.Msg == Win32Interop.WM_NCHITTEST && !_configStore.Current.ClickThrough && _configStore.Current.LayoutMode == "floating")
@@ -824,6 +935,8 @@ public sealed class LyricsHostForm : Form
 
     private void ExitApplication()
     {
+        CancelSlideAnimation();
+        _slideTimer.Dispose();
         SaveFloatingGeometry();
         UnregisterGlobalHotkeys();
         _tray.Dispose();
@@ -835,6 +948,8 @@ public sealed class LyricsHostForm : Form
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        CancelSlideAnimation();
+        _slideTimer.Dispose();
         SaveFloatingGeometry();
         UnregisterGlobalHotkeys();
         _tray.Dispose();
