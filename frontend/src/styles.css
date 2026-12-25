@@ -75,11 +75,80 @@ body,
     0 0 var(--shadow-spread) rgba(0, 0, 0, calc(var(--shadow-alpha) * 0.78));
 }
 
-.lyrics-stage.align-center .FmKaba_lyricLineWrapper {
+/* ==================== SCREEN-SIDE MIRROR ALIGNMENT (v1.2) ====================
+   - Left half of screen  (.align-left) : Main lyrics LEFT,  Sub-lyrics (BG / Duet) RIGHT
+   - Right half of screen (.align-right): Main lyrics RIGHT, Sub-lyrics (BG / Duet) LEFT
+   - Centered             (.align-center): All centered */
+
+/* 1. LEFT HALF MODE (Figure 2): Main -> Left, Sub/BG/Duet -> Right */
+.lyrics-stage.align-left .FmKaba_lyricLineWrapper {
+  align-items: flex-start !important;
+}
+.lyrics-stage.align-left .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+  text-align: left !important;
+  transform-origin: 0% 50% !important;
+}
+.lyrics-stage.align-left .FmKaba_isDuetWrapper {
+  align-items: flex-end !important;
+}
+.lyrics-stage.align-left .FmKaba_lyricDuetLine,
+.lyrics-stage.align-left .FmKaba_lyricBgLine {
+  text-align: right !important;
+  transform-origin: 100% 50% !important;
+}
+.lyrics-stage.align-left .FmKaba_bgWrapper {
+  align-self: stretch !important;
+  align-items: flex-end !important;
+  transform-origin: 100% 0% !important;
+}
+.lyrics-stage.align-left .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
+.lyrics-stage.align-left .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+  text-align: end;
+}
+.lyrics-stage.align-left .FmKaba_interludeDots {
+  left: 0 !important;
+  right: auto !important;
+}
+
+/* 2. RIGHT HALF MODE (Figure 4): Main -> Right, Sub/BG/Duet -> Left */
+.lyrics-stage.align-right .FmKaba_lyricLineWrapper {
+  align-items: flex-end !important;
+}
+.lyrics-stage.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+  text-align: right !important;
+  transform-origin: 100% 50% !important;
+}
+.lyrics-stage.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) .FmKaba_lyricMainLine span {
+  text-align: end;
+}
+.lyrics-stage.align-right .FmKaba_isDuetWrapper {
+  align-items: flex-start !important;
+}
+.lyrics-stage.align-right .FmKaba_lyricDuetLine,
+.lyrics-stage.align-right .FmKaba_lyricBgLine {
+  text-align: left !important;
+  transform-origin: 0% 50% !important;
+}
+.lyrics-stage.align-right .FmKaba_bgWrapper {
+  align-self: stretch !important;
+  align-items: flex-start !important;
+  transform-origin: 0% 0% !important;
+}
+.lyrics-stage.align-right .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
+.lyrics-stage.align-right .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+  text-align: start;
+}
+.lyrics-stage.align-right .FmKaba_interludeDots {
+  left: auto !important;
+  right: 0 !important;
+}
+
+/* 3. CENTERED MODE */
+.lyrics-stage.align-center .FmKaba_lyricLineWrapper,
+.lyrics-stage.align-center .FmKaba_bgWrapper {
   align-items: center !important;
   text-align: center !important;
 }
-
 .lyrics-stage.align-center .FmKaba_lyricLine {
   text-align: center !important;
   transform-origin: center center !important;
@@ -146,12 +215,30 @@ body,
     0 0 var(--shadow-spread) rgba(0, 0, 0, calc(var(--shadow-alpha) * 0.8));
 }
 
+/* Smooth mode mirrored main / sub alignment */
+.smooth-lyrics-scroll.align-left .smooth-line.is-main {
+  text-align: left;
+}
+.smooth-lyrics-scroll.align-left .smooth-line.is-sub {
+  text-align: right;
+}
+.smooth-lyrics-scroll.align-right .smooth-line.is-main {
+  text-align: right;
+}
+.smooth-lyrics-scroll.align-right .smooth-line.is-sub {
+  text-align: left;
+}
 .smooth-lyrics-scroll.align-center .smooth-line {
   text-align: center;
 }
 
-.smooth-line.is-duet {
-  text-align: right;
+.smooth-line.is-bg {
+  padding-top: 4px;
+  padding-bottom: 8px;
+}
+.smooth-line.is-bg .smooth-original {
+  font-size: max(calc(var(--amll-lp-font-size, 26px) * 0.72), 16px);
+  opacity: 0.85;
 }
 
 .smooth-line.is-active {

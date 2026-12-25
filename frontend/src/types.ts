@@ -1,10 +1,13 @@
 export type LayoutMode = 'dock-left' | 'dock-right' | 'floating';
 export type BackdropStyle = 'normal' | 'clear' | 'opaque' | 'blur' | 'acrylic';
 export type AnimationMode = 'fluid' | 'smooth';
+export type ScreenSide = 'left' | 'right';
+export type TextAlignMode = 'auto' | 'left' | 'center' | 'right';
 
 export interface AppConfig {
   configVersion?: number;
   layoutMode: LayoutMode;
+  screenSide?: ScreenSide;
   dockWidthPercent: number;
   floatingX: number;
   floatingY: number;
@@ -28,7 +31,7 @@ export interface AppConfig {
   enableBlurDepth: boolean;
   enableSpring: boolean;
   enableScale: boolean;
-  textAlign: 'left' | 'center';
+  textAlign: TextAlignMode;
   showRomaji: boolean;
   showTranslation: boolean;
   autoRomajiFallback: boolean;
@@ -51,6 +54,7 @@ export interface PlaybackSnapshot {
   positionMs: number;
   durationMs: number;
   anchorUnixMs: number;
+  isSeek?: boolean;
   coverDataUrl?: string | null;
 }
 
@@ -102,8 +106,9 @@ export interface LyricSearchCandidate {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  configVersion: 2,
+  configVersion: 3,
   layoutMode: 'dock-right',
+  screenSide: 'right',
   dockWidthPercent: 24,
   floatingX: 100,
   floatingY: 80,
@@ -127,14 +132,23 @@ export const DEFAULT_CONFIG: AppConfig = {
   enableBlurDepth: true,
   enableSpring: true,
   enableScale: true,
-  textAlign: 'left',
+  textAlign: 'auto',
   showRomaji: true,
   showTranslation: true,
   autoRomajiFallback: true,
   enableOnlineComplement: true,
-  globalOffsetMs: 200,
+  globalOffsetMs: 0,
   songOffsetsMs: {},
 };
+
+export function resolveEffectiveAlign(cfg: AppConfig): 'left' | 'center' | 'right' {
+  if (cfg.textAlign === 'left' || cfg.textAlign === 'center' || cfg.textAlign === 'right') {
+    return cfg.textAlign;
+  }
+  const side: ScreenSide =
+    cfg.screenSide || (cfg.layoutMode === 'dock-left' ? 'left' : 'right');
+  return side === 'right' ? 'right' : 'left';
+}
 
 export function getActiveArgb(cfg: AppConfig): string {
   switch (cfg.backdropStyle) {

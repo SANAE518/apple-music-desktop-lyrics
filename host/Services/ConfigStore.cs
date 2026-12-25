@@ -38,24 +38,29 @@ public sealed class ConfigStore
                 var cfg = JsonSerializer.Deserialize<AppConfig>(raw, JsonOpts);
                 if (cfg is not null)
                 {
-                    // Migrate v1.0 config -> v1.1 defaults (square corners + +200ms compensation)
                     bool migrated = false;
-                    if (cfg.ConfigVersion < 2)
+                    if (cfg.ConfigVersion < 3)
                     {
-                        cfg.ConfigVersion = 2;
-                        if (cfg.GlobalOffsetMs == 0) cfg.GlobalOffsetMs = 200;
+                        cfg.ConfigVersion = 3;
+                        // v1.2 AppleMusicClock natively calibrates the ~1500ms SMTC lag; reset old manual workarounds to 0ms
+                        cfg.GlobalOffsetMs = 0;
+                        cfg.SongOffsetsMs?.Clear();
                         cfg.CornerRadius = 0;
                         if (string.IsNullOrWhiteSpace(cfg.AnimationMode)) cfg.AnimationMode = "fluid";
+                        // Upgrade default alignment to automatic screen-side mirror alignment
+                        cfg.TextAlign = "auto";
                         migrated = true;
                     }
 
-                    // v1.1 strictly disables rounded corners on main window
                     cfg.CornerRadius = 0;
                     cfg.DockWidthPercent = Math.Clamp(cfg.DockWidthPercent, 18.0, 35.0);
                     cfg.FontSize = Math.Clamp(cfg.FontSize, 16, 42);
                     cfg.TextShadowIntensity = Math.Clamp(cfg.TextShadowIntensity, 0.0, 1.5);
                     if (cfg.AnimationMode != "fluid" && cfg.AnimationMode != "smooth")
                         cfg.AnimationMode = "fluid";
+                    if (cfg.TextAlign != "auto" && cfg.TextAlign != "left" && cfg.TextAlign != "center" && cfg.TextAlign != "right")
+                        cfg.TextAlign = "auto";
+                    cfg.ScreenSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
                     cfg.SongOffsetsMs ??= new(StringComparer.OrdinalIgnoreCase);
                     cfg.ManualOverrides ??= new(StringComparer.OrdinalIgnoreCase);
 

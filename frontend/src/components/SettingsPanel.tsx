@@ -81,13 +81,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ open, config, onCl
 
             <div className="slider-row">
               <div className="slider-label">
-                <span>全局提前补偿（默认 +200ms）</span>
+                <span>全局延迟微调（已内置 SMTC 校准，默认 0ms）</span>
                 <span>{config.globalOffsetMs >= 0 ? `+${config.globalOffsetMs}` : config.globalOffsetMs}ms</span>
               </div>
               <input
                 type="range"
-                min={-500}
-                max={800}
+                min={-2000}
+                max={2000}
                 step={50}
                 value={config.globalOffsetMs}
                 onChange={(e) => patch({ globalOffsetMs: Number(e.target.value) })}
@@ -247,19 +247,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ open, config, onCl
             </div>
 
             <div className="toggle-row">
-              <span>对齐方式</span>
+              <span>对齐方式（自动按左/右屏镜像）</span>
               <div className="mini-seg">
+                <button
+                  className={config.textAlign === 'auto' ? 'active' : ''}
+                  onClick={() => patch({ textAlign: 'auto' })}
+                  title="左半屏主左副右，右半屏主右副左"
+                >
+                  自动
+                </button>
                 <button
                   className={config.textAlign === 'left' ? 'active' : ''}
                   onClick={() => patch({ textAlign: 'left' })}
                 >
-                  左对齐
+                  左
                 </button>
                 <button
                   className={config.textAlign === 'center' ? 'active' : ''}
                   onClick={() => patch({ textAlign: 'center' })}
                 >
-                  居中
+                  中
+                </button>
+                <button
+                  className={config.textAlign === 'right' ? 'active' : ''}
+                  onClick={() => patch({ textAlign: 'right' })}
+                >
+                  右
                 </button>
               </div>
             </div>

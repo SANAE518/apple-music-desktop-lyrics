@@ -3,19 +3,24 @@ import type { AppConfig, LyricDocumentDto, PlaybackSnapshot } from '../types';
 
 interface SmoothLyricsViewProps {
   config: AppConfig;
+  effectiveAlign: 'left' | 'center' | 'right';
   playback: PlaybackSnapshot | null;
   lyrics: LyricDocumentDto | null;
 }
 
 /**
- * v1.1 Animation Mode B: Low-Load Smooth Switching (正常平稳切换 / 无跳动低负载模式)
- * - Zero filter:blur, zero spring bounce, zero per-word scaling or 120fps mask updates.
- * - Lightweight 100ms clock tick only triggers React state update when the active line index changes.
- * - Preserves full 3-layer typography (Original + Romaji + Chinese Translation).
+ * v1.2 Low-Load Smooth Switching (正常平稳切换 / 无跳动低负载模式):
+ * - Preserves both main lyrics AND sub-lyrics (isBG / isDuet) with mirrored opposite-side alignment.
+ * - Zero filter:blur, zero spring bounce, lightweight 100ms index check.
  */
-export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, playback, lyrics }) => {
+export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
+  config,
+  effectiveAlign,
+  playback,
+  lyrics,
+}) => {
   const lines = useMemo(
-    () => (lyrics?.lines || []).filter((l) => l.original && l.original.trim().length > 0 && !l.isBG),
+    () => (lyrics?.lines || []).filter((l) => l.original && l.original.trim().length > 0),
     [lyrics]
   );
 
@@ -26,7 +31,6 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, play
   const songKey = playback?.songKey || '';
   const totalOffsetMs = config.globalOffsetMs + (songKey ? config.songOffsetsMs[songKey] || 0 : 0);
 
-  // Lightweight 100ms index resolver — zero per-frame layout work
   useEffect(() => {
     if (lines.length === 0) {
       setActiveIndex(-1);
@@ -38,7 +42,6 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, play
       const elapsed = playback.isPlaying ? Math.max(0, Date.now() - playback.anchorUnixMs) : 0;
       const nowMs = Math.max(0, playback.positionMs + elapsed + totalOffsetMs);
 
-      // Find latest line whose startTime <= nowMs
       let idx = -1;
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].startTime <= nowMs) idx = i;
@@ -58,7 +61,6 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, play
     return () => window.clearInterval(id);
   }, [lines, playback, totalOffsetMs]);
 
-  // Smooth linear/ease-out scroll without spring bounce whenever activeIndex changes
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -79,11 +81,12 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, play
   }
 
   return (
-    <div ref={containerRef} className={`smooth-lyrics-scroll align-${config.textAlign}`}>
+    <div ref={containerRef} className={`smooth-lyrics-scroll align-${effectiveAlign}`}>
       <div className="smooth-lyrics-pad-top" />
       {lines.map((line, idx) => {
         const isActive = idx === activeIndex;
         const isPast = activeIndex >= 0 && idx < activeIndex;
+        const isSub = line.isBG || line.isDuet;
         return (
           <div
             key={`${line.key}-${idx}`}
@@ -91,8 +94,8 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({ config, play
               lineRefs.current[idx] = el;
             }}
             className={`smooth-line ${isActive ? 'is-active' : isPast ? 'is-past' : 'is-upcoming'} ${
-              line.isDuet ? 'is-duet' : ''
-            }`}
+              isSub ? 'is-sub' : 'is-main'
+            } ${line.isBG ? 'is-bg' : ''}`}
           >
             <div className="smooth-original">{line.original}</div>
             {config.showRomaji && line.romanLyric && (

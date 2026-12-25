@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices.WindowsRuntime;
+using System.Security.Cryptography;
 using AppleMusicLyrics.Models;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -11,11 +11,15 @@ public sealed class SmtcMediaService : IDisposable
     private GlobalSystemMediaTransportControlsSession? _currentSession;
     private System.Threading.Timer? _pollTimer;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private readonly AppleMusicClock _clock = new();
     private bool _disposed;
 
     private string _lastSongKey = string.Empty;
-    private string? _cachedCoverSongKey;
     private string? _cachedCoverDataUrl;
+    private string? _cachedCoverHash;
+    private string? _previousSongCoverHash;
+    private bool _coverResolvedForCurrentSong;
+    private DateTimeOffset _trackChangedAtUtc = DateTimeOffset.MinValue;
     private PlaybackSnapshot _lastSnapshot = new();
 
     public event Action<PlaybackSnapshot>? SnapshotUpdated;
@@ -32,12 +36,9 @@ public sealed class SmtcMediaService : IDisposable
             _manager.CurrentSessionChanged += OnCurrentSessionChanged;
             await RefreshSessionBindingAsync();
         }
-        catch
-        {
-            // Retry via timer if SMTC not ready at startup
-        }
+        catch { }
 
-        // 300ms lightweight heartbeat ensures instant track-change detection & tight SMTC clock calibration
+        // 300ms lightweight heartbeat keeps track switches, cover refreshes & smooth clock locked
         _pollTimer = new System.Threading.Timer(async _ =>
         {
             if (_disposed) return;
@@ -46,14 +47,10 @@ public sealed class SmtcMediaService : IDisposable
     }
 
     private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
-    {
-        _ = Task.Run(RefreshSessionBindingAsync);
-    }
+        => _ = Task.Run(RefreshSessionBindingAsync);
 
     private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
-    {
-        _ = Task.Run(RefreshSessionBindingAsync);
-    }
+        => _ = Task.Run(RefreshSessionBindingAsync);
 
     private async Task SafePollAsync()
     {
@@ -68,19 +65,13 @@ public sealed class SmtcMediaService : IDisposable
                     _manager.SessionsChanged += OnSessionsChanged;
                     _manager.CurrentSessionChanged += OnCurrentSessionChanged;
                 }
-                catch
-                {
-                    return;
-                }
+                catch { return; }
             }
 
             await RefreshSessionBindingCoreAsync();
-            await EmitCurrentSnapshotCoreAsync(forceEmit: false);
+            await EmitCurrentSnapshotCoreAsync(forceEmit: false, forceCheckCover: false);
         }
-        catch
-        {
-            // Keep polling silently on transient COM/WinRT errors
-        }
+        catch { }
         finally
         {
             _syncLock.Release();
@@ -93,11 +84,9 @@ public sealed class SmtcMediaService : IDisposable
         try
         {
             await RefreshSessionBindingCoreAsync();
-            await EmitCurrentSnapshotCoreAsync(forceEmit: true);
+            await EmitCurrentSnapshotCoreAsync(forceEmit: true, forceCheckCover: true);
         }
-        catch
-        {
-        }
+        catch { }
         finally
         {
             _syncLock.Release();
@@ -111,29 +100,25 @@ public sealed class SmtcMediaService : IDisposable
         GlobalSystemMediaTransportControlsSession? chosen = null;
         var sessions = _manager.GetSessions();
 
-        // Priority 1: Official Apple Music Windows app session
         foreach (var s in sessions)
         {
-            var appId = s.SourceAppUserModelId ?? string.Empty;
-            if (IsAppleMusicAppId(appId))
+            if (IsAppleMusicAppId(s.SourceAppUserModelId ?? string.Empty))
             {
                 chosen = s;
                 break;
             }
         }
 
-        // Priority 2: Current system session (so user can still preview even if Apple Music isn't open)
         chosen ??= _manager.GetCurrentSession();
         if (chosen is null && sessions.Count > 0)
-        {
             chosen = sessions[0];
-        }
 
         if (!ReferenceEquals(_currentSession, chosen))
         {
             DetachSession(_currentSession);
             _currentSession = chosen;
             AttachSession(_currentSession);
+            _clock.Reset();
         }
 
         return Task.CompletedTask;
@@ -160,20 +145,20 @@ public sealed class SmtcMediaService : IDisposable
     }
 
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true));
+        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: true));
 
     private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true));
+        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: false));
 
     private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true));
+        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: false, forceCheckCover: false));
 
-    private async Task HandleSessionEventAsync(bool forceEmit)
+    private async Task HandleSessionEventAsync(bool forceEmit, bool forceCheckCover)
     {
         await _syncLock.WaitAsync();
         try
         {
-            await EmitCurrentSnapshotCoreAsync(forceEmit);
+            await EmitCurrentSnapshotCoreAsync(forceEmit, forceCheckCover);
         }
         catch { }
         finally
@@ -188,7 +173,7 @@ public sealed class SmtcMediaService : IDisposable
         try
         {
             await RefreshSessionBindingCoreAsync();
-            await EmitCurrentSnapshotCoreAsync(forceEmit: true);
+            await EmitCurrentSnapshotCoreAsync(forceEmit: true, forceCheckCover: true);
             return _lastSnapshot;
         }
         finally
@@ -197,7 +182,7 @@ public sealed class SmtcMediaService : IDisposable
         }
     }
 
-    private async Task EmitCurrentSnapshotCoreAsync(bool forceEmit)
+    private async Task EmitCurrentSnapshotCoreAsync(bool forceEmit, bool forceCheckCover)
     {
         var nowUtc = DateTimeOffset.UtcNow;
         var nowUnixMs = nowUtc.ToUnixTimeMilliseconds();
@@ -217,6 +202,7 @@ public sealed class SmtcMediaService : IDisposable
         }
 
         string appId = _currentSession.SourceAppUserModelId ?? string.Empty;
+        bool isAppleMusic = IsAppleMusicAppId(appId);
         var playbackInfo = _currentSession.GetPlaybackInfo();
         var timeline = _currentSession.GetTimelineProperties();
 
@@ -232,19 +218,12 @@ public sealed class SmtcMediaService : IDisposable
         string album = (mediaProps?.AlbumTitle ?? string.Empty).Trim();
         string albumArtist = (mediaProps?.AlbumArtist ?? string.Empty).Trim();
 
-        // Apple Music on Windows sometimes formats Artist as "Artist — Album"
         if (artist.Contains(" — "))
         {
             var parts = artist.Split(" — ", 2, StringSplitOptions.TrimEntries);
             artist = parts[0];
             if (string.IsNullOrWhiteSpace(album) && parts.Length > 1)
-            {
                 album = parts[1];
-            }
-        }
-        else if (artist.Contains(" - ") && string.IsNullOrWhiteSpace(album) && IsAppleMusicAppId(appId))
-        {
-            // Keep artist intact unless clearly an album suffix
         }
 
         var status = playbackInfo?.PlaybackStatus ?? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
@@ -252,37 +231,68 @@ public sealed class SmtcMediaService : IDisposable
 
         double durationMs = Math.Max(0, (timeline.EndTime - timeline.StartTime).TotalMilliseconds);
         double rawPosMs = Math.Max(0, (timeline.Position - timeline.StartTime).TotalMilliseconds);
-
-        // Accurate SMTC UTC anchor compensation (v1.1):
-        // P(t) = Position + (Now_UTC - LastUpdatedTime_UTC) while playing.
-        double livePosMs = rawPosMs;
-        if (isPlaying && timeline.LastUpdatedTime != DateTimeOffset.MinValue)
-        {
-            var lastUpdatedUtc = timeline.LastUpdatedTime.ToUniversalTime();
-            double elapsedMs = (nowUtc - lastUpdatedUtc).TotalMilliseconds;
-            if (elapsedMs >= -500 && elapsedMs < 3600_000)
-            {
-                livePosMs = Math.Max(0, rawPosMs + Math.Max(0, elapsedMs));
-                if (durationMs > 0 && livePosMs > durationMs)
-                    livePosMs = durationMs;
-            }
-        }
+        var lastUpdatedUtc = timeline.LastUpdatedTime != DateTimeOffset.MinValue
+            ? timeline.LastUpdatedTime.ToUniversalTime()
+            : DateTimeOffset.MinValue;
 
         string songKey = NormalizeSongKey(title, artist);
+        bool isNewTrack = !string.IsNullOrEmpty(songKey) && !string.Equals(songKey, _lastSongKey, StringComparison.OrdinalIgnoreCase);
 
-        // Fetch thumbnail only once per track change
-        string? coverUrl = _cachedCoverSongKey == songKey ? _cachedCoverDataUrl : null;
-        if (_cachedCoverSongKey != songKey && mediaProps?.Thumbnail is not null)
+        if (isNewTrack)
         {
-            coverUrl = await ReadThumbnailAsDataUrlAsync(mediaProps.Thumbnail);
-            _cachedCoverSongKey = songKey;
-            _cachedCoverDataUrl = coverUrl;
+            // Save previous track's cover hash so we NEVER lock in Windows Apple Music's delayed stale thumbnail!
+            _previousSongCoverHash = _cachedCoverHash;
+            _cachedCoverDataUrl = null;
+            _cachedCoverHash = null;
+            _coverResolvedForCurrentSong = false;
+            _trackChangedAtUtc = nowUtc;
+            _clock.Reset(rawPosMs / 1000.0);
+        }
+
+        var (livePosMs, isDiscontinuity) = _clock.Update(rawPosMs, durationMs, lastUpdatedUtc, isPlaying, isAppleMusic);
+
+        // Cover art resolution with stale-thumbnail rejection & late-arrival retry:
+        // Windows Apple Music often updates Title before Thumbnail by 0.5-2.0s.
+        bool coverChanged = false;
+        double secsSinceSwitch = _trackChangedAtUtc != DateTimeOffset.MinValue
+            ? (nowUtc - _trackChangedAtUtc).TotalSeconds
+            : 999;
+
+        bool shouldCheckCover = mediaProps?.Thumbnail is not null
+            && (isNewTrack
+                || forceCheckCover
+                || (!_coverResolvedForCurrentSong && secsSinceSwitch <= 12.0));
+
+        if (shouldCheckCover)
+        {
+            var thumb = await ReadThumbnailWithHashAsync(mediaProps!.Thumbnail!);
+            if (thumb is not null)
+            {
+                bool matchesPreviousTrack = !string.IsNullOrEmpty(_previousSongCoverHash)
+                    && string.Equals(thumb.Value.Hash, _previousSongCoverHash, StringComparison.Ordinal);
+
+                // If hash differs from previous track -> definitely the new track's real artwork!
+                // If hash STILL equals previous track after 2.5s -> likely two consecutive tracks from the same album.
+                if (!matchesPreviousTrack || secsSinceSwitch >= 2.5)
+                {
+                    if (!string.Equals(thumb.Value.Hash, _cachedCoverHash, StringComparison.Ordinal))
+                    {
+                        _cachedCoverDataUrl = thumb.Value.DataUrl;
+                        _cachedCoverHash = thumb.Value.Hash;
+                        coverChanged = true;
+                    }
+                    if (!matchesPreviousTrack || secsSinceSwitch >= 5.0)
+                    {
+                        _coverResolvedForCurrentSong = true;
+                    }
+                }
+            }
         }
 
         var snapshot = new PlaybackSnapshot
         {
             HasSession = true,
-            IsAppleMusic = IsAppleMusicAppId(appId),
+            IsAppleMusic = isAppleMusic,
             SourceAppId = appId,
             IsPlaying = isPlaying,
             PlaybackStatus = status.ToString(),
@@ -294,24 +304,23 @@ public sealed class SmtcMediaService : IDisposable
             PositionMs = Math.Round(livePosMs, 2),
             DurationMs = Math.Round(durationMs, 2),
             AnchorUnixMs = nowUnixMs,
-            CoverDataUrl = coverUrl
+            IsSeek = isDiscontinuity,
+            CoverDataUrl = _cachedCoverDataUrl
         };
 
-        bool isNewTrack = !string.IsNullOrEmpty(songKey) && !string.Equals(songKey, _lastSongKey, StringComparison.OrdinalIgnoreCase);
-
-        // Determine whether anchor jumped or playback state changed
+        // Only emit timeline resync on meaningful changes (eliminates noisy backward floor-timer updates!)
         double predictedPrevPos = _lastSnapshot.PositionMs;
         if (_lastSnapshot.IsPlaying)
-        {
             predictedPrevPos += Math.Max(0, nowUnixMs - _lastSnapshot.AnchorUnixMs);
-        }
         double driftMs = Math.Abs(snapshot.PositionMs - predictedPrevPos);
 
         bool shouldEmit = forceEmit
             || isNewTrack
+            || coverChanged
+            || isDiscontinuity
             || snapshot.IsPlaying != _lastSnapshot.IsPlaying
             || Math.Abs(snapshot.DurationMs - _lastSnapshot.DurationMs) > 250
-            || driftMs > 55;
+            || driftMs > 220;
 
         _lastSnapshot = snapshot;
 
@@ -327,7 +336,7 @@ public sealed class SmtcMediaService : IDisposable
         }
     }
 
-    private static async Task<string?> ReadThumbnailAsDataUrlAsync(IRandomAccessStreamReference thumbRef)
+    private static async Task<(string DataUrl, string Hash)?> ReadThumbnailWithHashAsync(IRandomAccessStreamReference thumbRef)
     {
         try
         {
@@ -352,7 +361,8 @@ public sealed class SmtcMediaService : IDisposable
             else if (string.IsNullOrWhiteSpace(mime) || !mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
                 mime = "image/jpeg";
 
-            return $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
+            string hash = Convert.ToHexString(SHA256.HashData(bytes));
+            return ($"data:{mime};base64,{Convert.ToBase64String(bytes)}", hash);
         }
         catch
         {

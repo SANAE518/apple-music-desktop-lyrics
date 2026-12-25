@@ -31,7 +31,7 @@ export const QuickControls: React.FC<QuickControlsProps> = ({
 
   const handleReset = () => {
     if (offsetScope === 'global') {
-      postToHost('update-config', { globalOffsetMs: 200 });
+      postToHost('update-config', { globalOffsetMs: 0 });
     } else {
       postToHost('adjust-offset', { deltaMs: 0, scope: 'song', reset: true });
     }

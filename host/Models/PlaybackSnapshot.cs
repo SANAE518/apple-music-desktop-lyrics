@@ -34,6 +34,11 @@ public sealed class PlaybackSnapshot
     public long AnchorUnixMs { get; set; }
 
     /// <summary>
+    /// True only on genuine discontinuity / user seek (prevents AMLL interlude dot flicker).
+    /// </summary>
+    public bool IsSeek { get; set; }
+
+    /// <summary>
     /// Optional base64 data URI of track cover art.
     /// </summary>
     public string? CoverDataUrl { get; set; }

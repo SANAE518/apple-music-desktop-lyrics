@@ -395,6 +395,8 @@ public sealed class LyricsHostForm : Form
             cfg.EnableSpring = esp.GetBoolean();
         if (patch.TryGetProperty("enableScale", out var esc) && esc.ValueKind is JsonValueKind.True or JsonValueKind.False)
             cfg.EnableScale = esc.GetBoolean();
+        if (patch.TryGetProperty("globalOffsetMs", out var go) && go.TryGetInt32(out var gov))
+            cfg.GlobalOffsetMs = Math.Clamp(gov, -5000, 5000);
         if (patch.TryGetProperty("textAlign", out var ta) && ta.GetString() is string tas)
             cfg.TextAlign = tas;
         if (patch.TryGetProperty("showRomaji", out var sr) && sr.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -541,6 +543,7 @@ public sealed class LyricsHostForm : Form
                 int x = cfg.LayoutMode == "dock-left" ? work.Left : work.Right - width;
                 int y = work.Top;
                 SetBounds(x, y, width, height);
+                cfg.ScreenSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
             }
             else
             {
@@ -549,12 +552,42 @@ public sealed class LyricsHostForm : Form
                 int x = Math.Clamp(cfg.FloatingX, work.Left - w + 80, work.Right - 80);
                 int y = Math.Clamp(cfg.FloatingY, work.Top, work.Bottom - 80);
                 SetBounds(x, y, w, h);
+                UpdateScreenSideFromBounds();
             }
         }
         finally
         {
             _applyingLayout = false;
         }
+    }
+
+    private bool UpdateScreenSideFromBounds()
+    {
+        var cfg = _configStore.Current;
+        string nextSide;
+        if (cfg.LayoutMode == "dock-left")
+        {
+            nextSide = "left";
+        }
+        else if (cfg.LayoutMode == "dock-right")
+        {
+            nextSide = "right";
+        }
+        else
+        {
+            var screen = IsHandleCreated ? Screen.FromHandle(Handle) : (Screen.PrimaryScreen ?? Screen.AllScreens[0]);
+            var work = screen.WorkingArea;
+            int winCenterX = Left + Width / 2;
+            int monCenterX = work.Left + work.Width / 2;
+            nextSide = winCenterX >= monCenterX ? "right" : "left";
+        }
+
+        if (cfg.ScreenSide != nextSide)
+        {
+            cfg.ScreenSide = nextSide;
+            return true;
+        }
+        return false;
     }
 
     private static Screen FindSavedOrPrimaryScreen(string deviceName)
@@ -570,6 +603,10 @@ public sealed class LyricsHostForm : Form
     private void ScheduleSaveFloatingGeometry()
     {
         if (_applyingLayout || _configStore.Current.LayoutMode != "floating" || !Visible) return;
+        if (UpdateScreenSideFromBounds())
+        {
+            PushConfigToFrontend();
+        }
         _saveBoundsDebounce.Stop();
         _saveBoundsDebounce.Start();
     }

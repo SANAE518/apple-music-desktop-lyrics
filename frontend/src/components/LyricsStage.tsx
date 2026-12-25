@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { LyricPlayer, type LyricLine } from '@applemusic-like-lyrics/core';
 import '@applemusic-like-lyrics/core/style.css';
-import type { AppConfig, LyricDocumentDto, PlaybackSnapshot } from '../types';
+import {
+  resolveEffectiveAlign,
+  type AppConfig,
+  type LyricDocumentDto,
+  type PlaybackSnapshot,
+} from '../types';
 import { SmoothLyricsView } from './SmoothLyricsView';
 
 interface LyricsStageProps {
@@ -11,28 +16,35 @@ interface LyricsStageProps {
 }
 
 /**
- * Dual-Mode Lyrics Stage (v1.1):
- *   - Mode A ("fluid"): @applemusic-like-lyrics/core DomLyricPlayer with 60/120fps interpolation
- *     P(t) = Position + (Now_UTC - LastUpdatedTime_UTC) + Offset_ms (default +200ms)
- *   - Mode B ("smooth"): Low-Load SmoothLyricsView (unmounts AMLL completely for minimal GPU/CPU load)
+ * Dual-Mode Lyrics Stage (v1.2):
+ *   - Disables AMLL's oversensitive AutoSeekDetection & enforces strict monotonic clock advancement
+ *     with smooth rate-slewing during continuous playback so interlude dots (...) NEVER flicker!
+ *   - Supports automatic screen-side mirror alignment:
+ *       Left half  -> Main left, Sub/BG/Duet right
+ *       Right half -> Main right, Sub/BG/Duet left
  */
 export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyrics }) => {
   const isFluid = config.animationMode !== 'smooth';
+  const effectiveAlign = resolveEffectiveAlign(config);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<LyricPlayer | null>(null);
 
-  // High-precision playback anchor state using UTC anchorUnixMs (never frontend arrival drift)
+  // Smooth, strictly-monotonic internal clock driven by SMTC anchors
   const clockRef = useRef({
+    songKey: '',
     isPlaying: false,
-    p0Ms: 0,
-    anchorUnixMs: 0,
+    // Running display clock (ms, excluding user offset)
+    displayPosMs: 0,
+    // Target anchor from SMTC
+    targetP0Ms: 0,
+    targetAnchorUnixMs: 0,
     durationMs: 0,
-    offsetMs: 200,
+    offsetMs: 0,
     lastPushedMs: -1,
     pendingSeek: false,
   });
 
-  // 1. Mount AMLL DomLyricPlayer ONLY in fluid mode so smooth mode has 0 AMLL overhead
+  // 1. Mount AMLL DomLyricPlayer ONLY in fluid mode
   useEffect(() => {
     if (!isFluid) return;
     const host = containerRef.current;
@@ -42,7 +54,9 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     player.setWordFadeWidth(0.5);
     player.setAlignAnchor('center');
     player.setAlignPosition(0.36);
-    player.setEnableAutoSeekDetection(true);
+    // CRITICAL v1.2 FIX: Disable AMLL's auto-seek heuristic so tiny timer/IPC variance
+    // never triggers false LayoutReason.Seek (resetInterlude: true) and interlude dot flickering!
+    player.setEnableAutoSeekDetection(false);
     player.setEnableBlur(config.enableBlurDepth);
     player.setEnableSpring(config.enableSpring);
     player.setEnableScale(config.enableScale);
@@ -61,18 +75,41 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
       lastFrameTime = nowPerf;
 
       const clk = clockRef.current;
-      let currentMs = clk.p0Ms;
-      if (clk.isPlaying && clk.anchorUnixMs > 0) {
-        currentMs += Math.max(0, Date.now() - clk.anchorUnixMs);
-        if (clk.durationMs > 0 && currentMs > clk.durationMs) {
-          currentMs = clk.durationMs;
+
+      if (clk.isPlaying && clk.targetAnchorUnixMs > 0) {
+        const targetNow = clk.targetP0Ms + Math.max(0, Date.now() - clk.targetAnchorUnixMs);
+
+        if (clk.pendingSeek) {
+          clk.displayPosMs = targetNow;
+        } else {
+          // Advance display clock smoothly while gently slewing toward targetNow without EVER stepping backward
+          const error = targetNow - clk.displayPosMs;
+          let step = delta;
+          if (Math.abs(error) > 25) {
+            // Slew smoothly: speed up up to +15% if behind, slow down to 85% if ahead (strictly >= 0!)
+            const rate = Math.max(0.85, Math.min(1.15, 1 + error / 900));
+            step = delta * rate;
+          }
+          clk.displayPosMs = Math.max(0, clk.displayPosMs + step);
+        }
+
+        if (clk.durationMs > 0 && clk.displayPosMs > clk.durationMs) {
+          clk.displayPosMs = clk.durationMs;
         }
       }
-      const effectiveMs = Math.max(0, currentMs + clk.offsetMs);
 
-      if (clk.pendingSeek || Math.abs(effectiveMs - clk.lastPushedMs) >= 1) {
-        player.setCurrentTime(Math.round(effectiveMs), clk.pendingSeek);
-        clk.lastPushedMs = effectiveMs;
+      let effectiveMs = Math.max(0, clk.displayPosMs + clk.offsetMs);
+
+      // Strict monotonic guard during continuous playback: never push a backward timestamp to AMLL
+      // unless this is a genuine seek/offset adjustment (backward push unconditionally resets AMLL interludes!).
+      if (!clk.pendingSeek && clk.isPlaying && clk.lastPushedMs >= 0 && effectiveMs < clk.lastPushedMs) {
+        effectiveMs = clk.lastPushedMs;
+      }
+
+      const roundedMs = Math.round(effectiveMs);
+      if (clk.pendingSeek || Math.abs(roundedMs - clk.lastPushedMs) >= 1) {
+        player.setCurrentTime(roundedMs, clk.pendingSeek);
+        clk.lastPushedMs = roundedMs;
         clk.pendingSeek = false;
       }
 
@@ -99,34 +136,42 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     player.setEnableScale(config.enableScale);
   }, [config.enableBlurDepth, config.enableSpring, config.enableScale, isFluid]);
 
-  // 3. Sync UTC-calibrated playback anchor from Windows SMTC
+  // 3. Sync playback anchor from Windows SMTC AppleMusicClock
   useEffect(() => {
     const player = playerRef.current;
     const clk = clockRef.current;
 
     if (!playback || !playback.hasSession) {
       clk.isPlaying = false;
-      clk.p0Ms = 0;
-      clk.anchorUnixMs = Date.now();
+      clk.displayPosMs = 0;
+      clk.targetP0Ms = 0;
+      clk.targetAnchorUnixMs = Date.now();
+      clk.songKey = '';
       player?.pause();
       return;
     }
 
     const nowEpoch = Date.now();
-    const prevEstimate = clk.isPlaying && clk.anchorUnixMs > 0
-      ? clk.p0Ms + Math.max(0, nowEpoch - clk.anchorUnixMs)
-      : clk.p0Ms;
     const liveIncoming = playback.isPlaying
-      ? playback.positionMs + Math.max(0, nowEpoch - playback.anchorUnixMs)
-      : playback.positionMs;
+      ? Math.max(0, playback.positionMs + Math.max(0, nowEpoch - playback.anchorUnixMs))
+      : Math.max(0, playback.positionMs);
 
-    const isSeek = Math.abs(liveIncoming - prevEstimate) > 550;
+    const isTrackSwitch = playback.songKey !== clk.songKey;
+    const jumpMs = Math.abs(liveIncoming - clk.displayPosMs);
+    const isGenuineSeek = isTrackSwitch || !!playback.isSeek || jumpMs > 1400 || clk.lastPushedMs < 0;
 
-    clk.p0Ms = Math.max(0, playback.positionMs);
-    clk.anchorUnixMs = playback.anchorUnixMs;
+    clk.songKey = playback.songKey;
+    clk.targetP0Ms = Math.max(0, playback.positionMs);
+    clk.targetAnchorUnixMs = playback.anchorUnixMs;
     clk.durationMs = playback.durationMs || 0;
     clk.isPlaying = playback.isPlaying;
-    if (isSeek) clk.pendingSeek = true;
+
+    if (isGenuineSeek) {
+      clk.displayPosMs = liveIncoming;
+      clk.pendingSeek = true;
+    } else if (!playback.isPlaying) {
+      clk.displayPosMs = liveIncoming;
+    }
 
     if (player) {
       if (playback.isPlaying) player.resume();
@@ -134,11 +179,15 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     }
   }, [playback, isFluid]);
 
-  // 4. Sync global (+200ms default) + per-song timing offset
+  // 4. Sync user global + per-song timing offset (trigger gentle seek only when user actively changes offset)
   useEffect(() => {
     const songKey = playback?.songKey || '';
     const songOffset = songKey ? config.songOffsetsMs[songKey] || 0 : 0;
-    clockRef.current.offsetMs = config.globalOffsetMs + songOffset;
+    const nextOffset = config.globalOffsetMs + songOffset;
+    if (clockRef.current.offsetMs !== nextOffset) {
+      clockRef.current.offsetMs = nextOffset;
+      clockRef.current.pendingSeek = true;
+    }
   }, [config.globalOffsetMs, config.songOffsetsMs, playback?.songKey]);
 
   // 5. Transform LyricDocumentDto -> AMLL LyricLine[]
@@ -178,13 +227,12 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     if (!player) return;
 
     const clk = clockRef.current;
-    const nowPos = clk.isPlaying && clk.anchorUnixMs > 0
-      ? clk.p0Ms + Math.max(0, Date.now() - clk.anchorUnixMs)
-      : clk.p0Ms;
-    const initialTime = Math.max(0, Math.round(nowPos + clk.offsetMs));
+    const initialTime = Math.max(0, Math.round(clk.displayPosMs + clk.offsetMs));
 
     try {
       player.setLyricLines(amllLines, initialTime);
+      clk.lastPushedMs = initialTime;
+      clk.pendingSeek = false;
       player.update(0);
     } catch (err) {
       console.error('[LyricsStage] setLyricLines failed:', err);
@@ -195,7 +243,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
 
   return (
     <div
-      className={`lyrics-stage align-${config.textAlign} backdrop-${config.backdropStyle} anim-${config.animationMode}`}
+      className={`lyrics-stage align-${effectiveAlign} backdrop-${config.backdropStyle} anim-${config.animationMode}`}
       style={
         {
           '--amll-lp-font-size': `${config.fontSize}px`,
@@ -208,7 +256,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
       {isFluid ? (
         <div ref={containerRef} className="amll-mount" style={{ opacity: hasLyrics ? 1 : 0 }} />
       ) : (
-        <SmoothLyricsView config={config} playback={playback} lyrics={lyrics} />
+        <SmoothLyricsView config={config} effectiveAlign={effectiveAlign} playback={playback} lyrics={lyrics} />
       )}
 
       {!hasLyrics && (

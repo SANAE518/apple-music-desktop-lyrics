@@ -83,6 +83,13 @@ public static partial class TtmlParser
             }
         }
 
+        // 1b. Detect primary vocal agent (first <ttm:agent xml:id="..."/> or default "v1")
+        //     Any other agent (e.g. v2, v3, v1000, v2000, other) is treated as secondary/duet vocal.
+        string primaryAgent = root.Descendants()
+            .Where(e => e.Name.LocalName == "agent")
+            .Select(e => e.Attribute(NsXml + "id")?.Value ?? e.Attribute("id")?.Value)
+            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "v1";
+
         // 2. Parse <body> -> <p> lines
         var body = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "body");
         if (body is null) return doc;
@@ -99,9 +106,9 @@ public static partial class TtmlParser
             string key = p.Attribute(NsItunes + "key")?.Value ?? $"L{autoKey}";
             autoKey++;
 
-            string agent = p.Attribute(NsTtm + "agent")?.Value ?? string.Empty;
-            bool isDuet = agent.Equals("v2", StringComparison.OrdinalIgnoreCase)
-                || agent.Equals("v1000", StringComparison.OrdinalIgnoreCase);
+            string agent = p.Attribute(NsTtm + "agent")?.Value ?? p.Attribute("agent")?.Value ?? string.Empty;
+            bool isDuet = !string.IsNullOrWhiteSpace(agent)
+                && !agent.Equals(primaryAgent, StringComparison.OrdinalIgnoreCase);
 
             var line = ParseParagraph(p, key, startMs, endMs, isDuet, isBg: false, out var bgLines);
 
