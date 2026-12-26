@@ -16,6 +16,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LyricsStage } from './components/LyricsStage';
 import { TopBar } from './components/TopBar';
 import { QuickControls } from './components/QuickControls';
+import { MediaTransportControls } from './components/MediaTransportControls';
 import { SearchModal } from './components/SearchModal';
 
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
@@ -279,14 +280,21 @@ export const App: React.FC = () => {
       </ErrorBoundary>
 
       {!dragMode && (
-        <QuickControls
-          visible={showChrome}
-          config={config}
-          playback={playback}
-          onOpenSearch={() => {
-            setSearchOpen(true);
-          }}
-        />
+        <>
+          <MediaTransportControls
+            visible={showChrome}
+            clickThrough={config.clickThrough}
+            playback={playback}
+          />
+          <QuickControls
+            visible={showChrome}
+            config={config}
+            playback={playback}
+            onOpenSearch={() => {
+              setSearchOpen(true);
+            }}
+          />
+        </>
       )}
 
       <ErrorBoundary name="SearchModal">

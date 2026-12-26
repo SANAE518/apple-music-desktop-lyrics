@@ -303,6 +303,91 @@ public sealed class SmtcMediaService : IDisposable
         }
     }
 
+    /// <summary>
+    /// v1.4 Requirement #2: Targeted SMTC transport controls — ONLY ever invokes the strictly filtered
+    /// Apple Music session (NEVER sends global media keys or controls browsers/other players).
+    /// </summary>
+    public Task<bool> TrySkipPreviousAsync()
+        => ExecuteTargetedAppleControlAsync(async s => await s.TrySkipPreviousAsync(), "SkipPrevious");
+
+    public Task<bool> TryTogglePlayPauseAsync()
+        => ExecuteTargetedAppleControlAsync(async s => await s.TryTogglePlayPauseAsync(), "TogglePlayPause");
+
+    public Task<bool> TrySkipNextAsync()
+        => ExecuteTargetedAppleControlAsync(async s => await s.TrySkipNextAsync(), "SkipNext");
+
+    private async Task<bool> ExecuteTargetedAppleControlAsync(
+        Func<GlobalSystemMediaTransportControlsSession, Task<bool>> invokeControl,
+        string actionName)
+    {
+        if (_disposed) return false;
+
+        GlobalSystemMediaTransportControlsSession? target = null;
+        bool acquired = false;
+        try
+        {
+            await _syncLock.WaitAsync();
+            acquired = true;
+            if (_disposed) return false;
+            if (_manager is null) await AcquireManagerAsync();
+            if (_currentSession is null) await RefreshSessionBindingCoreAsync();
+
+            if (_currentSession is not null && IsAppleMusicAppId(_currentSession.SourceAppUserModelId ?? string.Empty))
+            {
+                target = _currentSession;
+            }
+        }
+        catch (COMException ex)
+        {
+            _consecutiveComFailures++;
+            AppLogger.Log($"SMTC {actionName} session lookup COMException: 0x{ex.HResult:X8}");
+            DetachSession(_currentSession);
+            _currentSession = null;
+        }
+        catch { }
+        finally
+        {
+            if (acquired && !_disposed)
+            {
+                try { _syncLock.Release(); } catch { }
+            }
+        }
+
+        if (target is null)
+            return false;
+
+        try
+        {
+            bool ok = await invokeControl(target);
+            if (!_disposed)
+            {
+                // Immediately refresh playback status / track info after control action
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(120);
+                        if (!_disposed) await ForceRefreshAsync();
+                        await Task.Delay(280);
+                        if (!_disposed) await ForceRefreshAsync();
+                    }
+                    catch { }
+                });
+            }
+            return ok;
+        }
+        catch (COMException ex)
+        {
+            AppLogger.Log($"SMTC {actionName} COMException: 0x{ex.HResult:X8}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log($"SMTC {actionName} error: {ex.Message}");
+            return false;
+        }
+    }
+
     private async Task EmitCurrentSnapshotCoreAsync(bool forceEmit, bool forceCheckCover)
     {
         var nowUtc = DateTimeOffset.UtcNow;

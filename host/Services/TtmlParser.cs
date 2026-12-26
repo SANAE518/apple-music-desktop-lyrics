@@ -6,6 +6,15 @@ using AppleMusicLyrics.Models;
 
 namespace AppleMusicLyrics.Services;
 
+/// <summary>
+/// v1.4 Apple Music Native Dual-Vocal TTML Parser:
+///   - Extracts full ttm:agent vocal roles (v1, v2, v1000...) and embedded <span ttm:role="x-bg"> background vocals.
+///   - Splits official <iTunesMetadata> <translations> and <transliterations> cleanly into main-line and
+///     embedded x-bg sub-line tracks so background vocals receive their exact official phonetic/romanization & translation.
+///   - Preserves outer parentheses/punctuation in XText nodes (e.g. "(霜露改 四季循 何时终)") inside timed Words so
+///     syllable-level rendering never drops brackets or punctuation.
+///   - Never allows an embedded x-bg start timestamp to truncate its parent main line's end timestamp.
+/// </summary>
 public static partial class TtmlParser
 {
     private static readonly XNamespace NsTtml = "http://www.w3.org/ns/ttml";
@@ -41,14 +50,16 @@ public static partial class TtmlParser
         var timingAttr = root.Attribute(NsItunes + "timing")?.Value ?? string.Empty;
         bool isWordTiming = timingAttr.Equals("Word", StringComparison.OrdinalIgnoreCase);
 
-        // 1. Extract Apple Music <iTunesMetadata> keyed translations & transliterations (for="L1"...)
+        // 1. Extract Apple Music <iTunesMetadata> keyed translations & transliterations (for="L1"...),
+        //    separating main text from nested <span ttm:role="x-bg"> sub-vocal text!
         var keyedTranslations = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var keyedBgTranslations = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var keyedRomaji = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var keyedBgRomaji = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
         var itunesMeta = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "iTunesMetadata");
         if (itunesMeta is not null)
         {
-            // Translations: prefer Simplified Chinese -> Traditional Chinese -> any zh -> first available
             var translationNodes = itunesMeta.Descendants().Where(e => e.Name.LocalName == "translation").ToList();
             var chosenTrans = ChoosePreferredTranslation(translationNodes);
             if (chosenTrans is not null)
@@ -56,16 +67,16 @@ public static partial class TtmlParser
                 foreach (var textEl in chosenTrans.Elements().Where(e => e.Name.LocalName == "text"))
                 {
                     var key = textEl.Attribute("for")?.Value;
-                    if (!string.IsNullOrWhiteSpace(key))
-                    {
-                        var val = ExtractCleanText(textEl);
-                        if (!string.IsNullOrWhiteSpace(val))
-                            keyedTranslations[key] = val;
-                    }
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+
+                    var (mainVal, bgVals) = ExtractMainAndBgTexts(textEl);
+                    if (!string.IsNullOrWhiteSpace(mainVal))
+                        keyedTranslations[key] = mainVal;
+                    if (bgVals.Count > 0)
+                        keyedBgTranslations[key] = bgVals;
                 }
             }
 
-            // Transliterations (Romaji / Pinyin / etc.)
             var translitNodes = itunesMeta.Descendants().Where(e => e.Name.LocalName == "transliteration").ToList();
             var chosenTranslit = ChoosePreferredTransliteration(translitNodes);
             if (chosenTranslit is not null)
@@ -73,31 +84,42 @@ public static partial class TtmlParser
                 foreach (var textEl in chosenTranslit.Elements().Where(e => e.Name.LocalName == "text"))
                 {
                     var key = textEl.Attribute("for")?.Value;
-                    if (!string.IsNullOrWhiteSpace(key))
-                    {
-                        var val = ExtractCleanText(textEl);
-                        if (!string.IsNullOrWhiteSpace(val))
-                            keyedRomaji[key] = val;
-                    }
+                    if (string.IsNullOrWhiteSpace(key)) continue;
+
+                    var (mainVal, bgVals) = ExtractMainAndBgTexts(textEl);
+                    if (!string.IsNullOrWhiteSpace(mainVal))
+                        keyedRomaji[key] = mainVal;
+                    if (bgVals.Count > 0)
+                        keyedBgRomaji[key] = bgVals;
                 }
             }
         }
 
-        // 1b. Detect primary vocal agent (first <ttm:agent xml:id="..."/> or default "v1")
-        //     Any other agent (e.g. v2, v3, v1000, v2000, other) is treated as secondary/duet vocal.
-        string primaryAgent = root.Descendants()
-            .Where(e => e.Name.LocalName == "agent")
+        // 1b. Detect primary vocal agent:
+        //     Prefer first <ttm:agent type="person" xml:id="..."/> -> first <ttm:agent> -> first <p ttm:agent> -> "v1".
+        var agentElements = root.Descendants().Where(e => e.Name.LocalName == "agent").ToList();
+        string? primaryAgent = agentElements
+            .Where(e => string.Equals(e.Attribute("type")?.Value, "person", StringComparison.OrdinalIgnoreCase))
             .Select(e => e.Attribute(NsXml + "id")?.Value ?? e.Attribute("id")?.Value)
-            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "v1";
+            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
+
+        primaryAgent ??= agentElements
+            .Select(e => e.Attribute(NsXml + "id")?.Value ?? e.Attribute("id")?.Value)
+            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
 
         // 2. Parse <body> -> <p> lines
         var body = root.Descendants().FirstOrDefault(e => e.Name.LocalName == "body");
         if (body is null) return doc;
 
+        var paragraphs = body.Descendants().Where(e => e.Name.LocalName == "p").ToList();
+        primaryAgent ??= paragraphs
+            .Select(p => p.Attribute(NsTtm + "agent")?.Value ?? p.Attribute("agent")?.Value)
+            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id)) ?? "v1";
+
         var lines = new List<LyricLineDto>();
         int autoKey = 1;
 
-        foreach (var p in body.Descendants().Where(e => e.Name.LocalName == "p"))
+        foreach (var p in paragraphs)
         {
             double startMs = ParseTimestamp(p.Attribute("begin")?.Value);
             double endMs = ParseTimestamp(p.Attribute("end")?.Value);
@@ -106,11 +128,11 @@ public static partial class TtmlParser
             string key = p.Attribute(NsItunes + "key")?.Value ?? $"L{autoKey}";
             autoKey++;
 
-            string agent = p.Attribute(NsTtm + "agent")?.Value ?? p.Attribute("agent")?.Value ?? string.Empty;
+            string agent = (p.Attribute(NsTtm + "agent")?.Value ?? p.Attribute("agent")?.Value ?? string.Empty).Trim();
             bool isDuet = !string.IsNullOrWhiteSpace(agent)
                 && !agent.Equals(primaryAgent, StringComparison.OrdinalIgnoreCase);
 
-            var line = ParseParagraph(p, key, startMs, endMs, isDuet, isBg: false, out var bgLines);
+            var line = ParseParagraph(p, key, agent, startMs, endMs, isDuet, isBg: false, out var bgLines);
 
             // Attach keyed iTunesMetadata translation & romaji if inline didn't already supply them
             if (string.IsNullOrWhiteSpace(line.TranslatedLyric) && keyedTranslations.TryGetValue(key, out var kt))
@@ -118,16 +140,44 @@ public static partial class TtmlParser
             if (string.IsNullOrWhiteSpace(line.RomanLyric) && keyedRomaji.TryGetValue(key, out var kr))
                 line.RomanLyric = kr;
 
+            // Attach keyed x-bg sub-vocal translation & transliteration (matched by index inside <text for="key">)
+            keyedBgTranslations.TryGetValue(key, out var bgTransList);
+            keyedBgRomaji.TryGetValue(key, out var bgRomajiList);
+
+            for (int bgIdx = 0; bgIdx < bgLines.Count; bgIdx++)
+            {
+                var bg = bgLines[bgIdx];
+                if (string.IsNullOrWhiteSpace(bg.TranslatedLyric))
+                {
+                    if (bgTransList is not null && bgIdx < bgTransList.Count && !string.IsNullOrWhiteSpace(bgTransList[bgIdx]))
+                        bg.TranslatedLyric = bgTransList[bgIdx];
+                    else if (keyedTranslations.TryGetValue(bg.Key, out var bkt))
+                        bg.TranslatedLyric = bkt;
+                }
+                if (string.IsNullOrWhiteSpace(bg.RomanLyric))
+                {
+                    if (bgRomajiList is not null && bgIdx < bgRomajiList.Count && !string.IsNullOrWhiteSpace(bgRomajiList[bgIdx]))
+                        bg.RomanLyric = bgRomajiList[bgIdx];
+                    else if (keyedRomaji.TryGetValue(bg.Key, out var bkr))
+                        bg.RomanLyric = bkr;
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(line.Original))
             {
                 lines.Add(line);
                 if (bgLines.Count > 0)
                     lines.AddRange(bgLines);
             }
+            else if (bgLines.Count > 0)
+            {
+                // Standalone x-bg line without parent main text
+                lines.AddRange(bgLines);
+            }
         }
 
         // Fill missing EndTime ONLY from own words or next NON-BG main line's StartTime
-        // (v1.2 Fix 2.3.1: NEVER let an embedded x-bg sub-lyric's begin truncate its parent main line's end!)
+        // (NEVER let an embedded x-bg sub-lyric's begin truncate its parent main line's end!)
         for (int i = 0; i < lines.Count; i++)
         {
             var ln = lines[i];
@@ -170,6 +220,7 @@ public static partial class TtmlParser
     private static LyricLineDto ParseParagraph(
         XElement p,
         string key,
+        string agent,
         double startMs,
         double endMs,
         bool isDuet,
@@ -180,6 +231,7 @@ public static partial class TtmlParser
         var line = new LyricLineDto
         {
             Key = key,
+            Agent = agent,
             StartTime = startMs,
             EndTime = endMs,
             IsDuet = isDuet,
@@ -188,6 +240,7 @@ public static partial class TtmlParser
 
         var originalBuilder = new StringBuilder();
         var words = new List<LyricWord>();
+        string pendingPrefix = string.Empty;
 
         foreach (var node in p.Nodes())
         {
@@ -196,19 +249,49 @@ public static partial class TtmlParser
                 var txt = textNode.Value;
                 if (string.IsNullOrEmpty(txt)) continue;
 
-                // Preserve single inter-word spaces between timed spans
-                if (words.Count > 0 && string.IsNullOrWhiteSpace(txt))
+                if (string.IsNullOrWhiteSpace(txt))
                 {
-                    if (!words[^1].Word.EndsWith(' '))
+                    // Preserve single inter-word space between timed spans (English, Minnan, CJK phrases)
+                    if (words.Count > 0 && !words[^1].Word.EndsWith(' '))
                     {
                         words[^1].Word += " ";
                         originalBuilder.Append(' ');
                     }
+                    else if (pendingPrefix.Length > 0 && !pendingPrefix.EndsWith(' '))
+                    {
+                        pendingPrefix += " ";
+                    }
                 }
-                else if (!string.IsNullOrWhiteSpace(txt))
+                else
                 {
+                    // Preserve outer brackets/punctuation (e.g. "(" and ")" around x-bg spans) inside Words!
                     var cleaned = CollapseWhitespace(txt);
                     originalBuilder.Append(cleaned);
+
+                    if (words.Count == 0)
+                    {
+                        pendingPrefix += cleaned.TrimStart();
+                    }
+                    else
+                    {
+                        string trimmed = cleaned.Trim();
+                        bool leadingSpace = char.IsWhiteSpace(cleaned[0]);
+                        bool trailingSpace = char.IsWhiteSpace(cleaned[^1]);
+                        if (IsOpeningPunctuation(trimmed))
+                        {
+                            if (leadingSpace && !words[^1].Word.EndsWith(' '))
+                                words[^1].Word += " ";
+                            pendingPrefix += trimmed;
+                        }
+                        else
+                        {
+                            if (leadingSpace && !words[^1].Word.EndsWith(' ') && !IsClosingPunctuation(trimmed))
+                                words[^1].Word += " ";
+                            words[^1].Word += trimmed;
+                            if (trailingSpace && !words[^1].Word.EndsWith(' '))
+                                words[^1].Word += " ";
+                        }
+                    }
                 }
             }
             else if (node is XElement el && el.Name.LocalName == "span")
@@ -235,9 +318,12 @@ public static partial class TtmlParser
                 {
                     double bgStart = ParseTimestamp(el.Attribute("begin")?.Value);
                     double bgEnd = ParseTimestamp(el.Attribute("end")?.Value);
+                    string bgAgent = (el.Attribute(NsTtm + "agent")?.Value ?? el.Attribute("agent")?.Value ?? agent).Trim();
+                    string bgKey = bgLines.Count == 0 ? $"{key}_bg" : $"{key}_bg{bgLines.Count + 1}";
                     var bgLine = ParseParagraph(
                         el,
-                        key + "_bg",
+                        bgKey,
+                        bgAgent,
                         double.IsNaN(bgStart) ? startMs : bgStart,
                         double.IsNaN(bgEnd) ? endMs : bgEnd,
                         isDuet,
@@ -258,20 +344,35 @@ public static partial class TtmlParser
                 originalBuilder.Append(wText);
                 if (!double.IsNaN(wStart))
                 {
+                    string combined = pendingPrefix.Length > 0 ? pendingPrefix + wText : wText;
+                    pendingPrefix = string.Empty;
                     words.Add(new LyricWord
                     {
                         StartTime = wStart,
                         EndTime = double.IsNaN(wEnd) ? wStart + 250 : Math.Max(wStart, wEnd),
-                        Word = wText
+                        Word = combined
                     });
+                }
+                else if (words.Count > 0)
+                {
+                    words[^1].Word += wText;
+                }
+                else
+                {
+                    pendingPrefix += wText;
                 }
             }
         }
 
-        line.Original = originalBuilder.ToString().Trim();
+        if (pendingPrefix.Length > 0 && words.Count > 0)
+        {
+            words[^1].Word += pendingPrefix;
+        }
+
+        line.Original = CollapseWhitespace(originalBuilder.ToString()).Trim();
         if (words.Count > 0)
         {
-            // Trim trailing spaces on last word only
+            words[0].Word = words[0].Word.TrimStart();
             words[^1].Word = words[^1].Word.TrimEnd();
             line.Words = words;
             if (double.IsNaN(line.StartTime) || line.StartTime <= 0)
@@ -282,6 +383,59 @@ public static partial class TtmlParser
 
         return line;
     }
+
+    /// <summary>
+    /// Extracts main text and any nested <span ttm:role="x-bg"> texts separately from an
+    /// iTunesMetadata <text for="L..."> node so background vocals receive their own official
+    /// transliteration / translation without polluting the main line.
+    /// </summary>
+    private static (string MainText, List<string> BgTexts) ExtractMainAndBgTexts(XElement textEl)
+    {
+        var mainSb = new StringBuilder();
+        var bgList = new List<string>();
+
+        foreach (var node in textEl.Nodes())
+        {
+            if (node is XText t)
+            {
+                mainSb.Append(t.Value);
+            }
+            else if (node is XElement child)
+            {
+                var role = child.Attribute(NsTtm + "role")?.Value ?? child.Attribute("role")?.Value ?? string.Empty;
+                if (role.Equals("x-bg", StringComparison.OrdinalIgnoreCase))
+                {
+                    var bgClean = StripOuterParensIfBalanced(ExtractCleanText(child));
+                    if (!string.IsNullOrWhiteSpace(bgClean))
+                        bgList.Add(bgClean);
+                }
+                else
+                {
+                    mainSb.Append(ExtractCleanText(child));
+                }
+            }
+        }
+
+        return (CollapseWhitespace(mainSb.ToString()).Trim(), bgList);
+    }
+
+    private static string StripOuterParensIfBalanced(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        string s = text.Trim();
+        if ((s.StartsWith('(') && s.EndsWith(')')) || (s.StartsWith('（') && s.EndsWith('）')))
+        {
+            string inner = s[1..^1].Trim();
+            if (!string.IsNullOrWhiteSpace(inner)) return inner;
+        }
+        return s;
+    }
+
+    private static bool IsOpeningPunctuation(string s)
+        => s is "(" or "（" or "[" or "【" or "「" or "『" or "“" or "《";
+
+    private static bool IsClosingPunctuation(string s)
+        => s is ")" or "）" or "]" or "】" or "」" or "』" or "”" or "》" or "," or "，" or "." or "。" or "!" or "！" or "?" or "？" or ";" or "；" or ":" or "：";
 
     private static XElement? ChoosePreferredTranslation(List<XElement> nodes)
     {
@@ -308,12 +462,11 @@ public static partial class TtmlParser
 
     private static string ExtractCleanText(XElement el)
     {
-        // Concatenate inner text while respecting spacing between child spans
         var sb = new StringBuilder();
         foreach (var node in el.Nodes())
         {
             if (node is XText t) sb.Append(t.Value);
-            else if (node is XElement child) sb.Append(child.Value);
+            else if (node is XElement child) sb.Append(ExtractCleanText(child));
         }
         return CollapseWhitespace(sb.ToString()).Trim();
     }

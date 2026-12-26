@@ -18,6 +18,7 @@ public sealed class LyricLineDto
     public string TranslatedLyric { get; set; } = string.Empty;
     public bool IsBG { get; set; }
     public bool IsDuet { get; set; }
+    public string Agent { get; set; } = string.Empty;
 }
 
 public sealed class LyricDocumentDto

@@ -137,6 +137,8 @@ public sealed class ConfigStore
         cfg.GlobalOffsetMs = Math.Clamp(cfg.GlobalOffsetMs, -3000, 3000);
         if (cfg.AnimationMode != "fluid" && cfg.AnimationMode != "smooth")
             cfg.AnimationMode = "fluid";
+        if (cfg.FrameRateMode != 60 && cfg.FrameRateMode != 120)
+            cfg.FrameRateMode = 60;
         if (cfg.TextAlign != "auto" && cfg.TextAlign != "left" && cfg.TextAlign != "center" && cfg.TextAlign != "right")
             cfg.TextAlign = "auto";
         if (cfg.BackdropStyle is not ("normal" or "clear" or "opaque" or "blur" or "acrylic"))

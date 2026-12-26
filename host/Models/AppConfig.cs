@@ -57,6 +57,9 @@ public sealed class AppConfig
     // "smooth" = 正常平稳切换 (低负载无跳动)
     public string AnimationMode { get; set; } = "fluid";
 
+    // Target render frame rate mode: 60 (power-saving) | 120 (high-refresh-rate)
+    public int FrameRateMode { get; set; } = 60;
+
     public bool EnableBlurDepth { get; set; } = true;
     public bool EnableSpring { get; set; } = true;
     public bool EnableScale { get; set; } = true;

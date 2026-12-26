@@ -557,6 +557,18 @@ public sealed class LyricsHostForm : Form
                     Win32Interop.ActivateOrLaunchAppleMusic();
                     break;
 
+                case "media-previous":
+                    await _smtc.TrySkipPreviousAsync();
+                    break;
+
+                case "media-toggle-play-pause":
+                    await _smtc.TryTogglePlayPauseAsync();
+                    break;
+
+                case "media-next":
+                    await _smtc.TrySkipNextAsync();
+                    break;
+
                 case "start-drag":
                     if (!_configStore.Current.ClickThrough)
                     {
@@ -1024,6 +1036,8 @@ public sealed class LyricsHostForm : Form
         cfg.CornerRadius = 0;
         if (patch.TryGetProperty("animationMode", out var am) && am.GetString() is string ams && (ams == "fluid" || ams == "smooth"))
             cfg.AnimationMode = ams;
+        if (patch.TryGetProperty("frameRateMode", out var frm) && frm.TryGetInt32(out var frmv) && (frmv == 60 || frmv == 120))
+            cfg.FrameRateMode = frmv;
         if (patch.TryGetProperty("textShadowIntensity", out var tsi) && tsi.TryGetDouble(out var tsiv))
             cfg.TextShadowIntensity = Math.Clamp(tsiv, 0.0, 1.5);
         if (patch.TryGetProperty("fontSize", out var fs) && fs.TryGetInt32(out var fsv))

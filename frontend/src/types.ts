@@ -1,6 +1,7 @@
 export type LayoutMode = 'dock-left' | 'dock-right' | 'floating';
 export type BackdropStyle = 'normal' | 'clear' | 'opaque' | 'blur' | 'acrylic';
 export type AnimationMode = 'fluid' | 'smooth';
+export type FrameRateMode = 60 | 120;
 export type ScreenSide = 'left' | 'right';
 export type TextAlignMode = 'auto' | 'left' | 'center' | 'right';
 
@@ -33,6 +34,7 @@ export interface AppConfig {
   textShadowIntensity: number;
   fontSize: number;
   animationMode: AnimationMode;
+  frameRateMode: FrameRateMode;
   enableBlurDepth: boolean;
   enableSpring: boolean;
   enableScale: boolean;
@@ -109,6 +111,7 @@ export interface LyricLineDto {
   translatedLyric: string;
   isBG: boolean;
   isDuet: boolean;
+  agent?: string;
 }
 
 export interface LyricDocumentDto {
@@ -169,6 +172,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   textShadowIntensity: 0.75,
   fontSize: 26,
   animationMode: 'fluid',
+  frameRateMode: 60,
   enableBlurDepth: true,
   enableSpring: true,
   enableScale: true,

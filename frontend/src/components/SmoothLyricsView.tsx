@@ -4,6 +4,7 @@ import type { AppConfig, LyricDocumentDto, PlaybackSnapshot } from '../types';
 interface SmoothLyricsViewProps {
   config: AppConfig;
   effectiveAlign: 'left' | 'center' | 'right';
+  alignMode: 'auto' | 'fixed';
   playback: PlaybackSnapshot | null;
   lyrics: LyricDocumentDto | null;
 }
@@ -23,6 +24,7 @@ interface SmoothState {
 export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
   config,
   effectiveAlign,
+  alignMode,
   playback,
   lyrics,
 }) => {
@@ -118,16 +120,29 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    if (state.anchorIndex < 0) {
-      container.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-    const targetEl = lineRefs.current[state.anchorIndex];
-    if (!targetEl) return;
 
-    const anchorOffset = container.clientHeight * 0.34;
-    const targetTop = Math.max(0, targetEl.offsetTop - anchorOffset);
-    container.scrollTo({ top: targetTop, behavior: 'smooth' });
+    const scrollToCenteredAnchor = (behavior: ScrollBehavior) => {
+      if (state.anchorIndex < 0) {
+        container.scrollTo({ top: 0, behavior });
+        return;
+      }
+      const targetEl = lineRefs.current[state.anchorIndex];
+      if (!targetEl) return;
+
+      // v1.4 Strict 50% vertical centering (Section 2.3.1):
+      // targetY = activeLine.offsetTop + activeLine.offsetHeight / 2 - lyricsViewport.clientHeight * 0.5
+      const targetTop = Math.max(
+        0,
+        targetEl.offsetTop + targetEl.offsetHeight / 2 - container.clientHeight * 0.5
+      );
+      container.scrollTo({ top: targetTop, behavior });
+    };
+
+    scrollToCenteredAnchor('smooth');
+
+    const ro = new ResizeObserver(() => scrollToCenteredAnchor('auto'));
+    ro.observe(container);
+    return () => ro.disconnect();
   }, [state.anchorIndex, lines]);
 
   if (lines.length === 0) {
@@ -137,7 +152,7 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
   const activeLookup = new Set(state.activeSet);
 
   return (
-    <div ref={containerRef} className={`smooth-lyrics-scroll align-${effectiveAlign}`}>
+    <div ref={containerRef} className={`smooth-lyrics-scroll align-${effectiveAlign} align-mode-${alignMode}`}>
       <div className="smooth-lyrics-pad-top" />
       {lines.map((line, idx) => {
         const isActive = activeLookup.has(idx);

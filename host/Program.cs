@@ -19,7 +19,7 @@ internal static class Program
             e.SetObserved();
         };
 
-        AppLogger.Log("AppleMusicLyrics v1.3.0 starting...");
+        AppLogger.Log("AppleMusicLyrics v1.4.0 starting...");
 
         _singleInstanceMutex = new Mutex(true, "Local\\AppleMusicDesktopLyrics_SingleInstance_v1", out bool createdNew);
         if (!createdNew)

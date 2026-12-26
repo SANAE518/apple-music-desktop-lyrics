@@ -27,6 +27,7 @@
   "textShadowIntensity": 0.75,
   "fontSize": 26,
   "animationMode": "fluid",
+  "frameRateMode": 60,
   "enableBlurDepth": true,
   "enableSpring": true,
   "enableScale": true,

@@ -84,129 +84,264 @@ body,
   padding-bottom: 14px !important;
   padding-left: 24px !important;
   padding-right: 24px !important;
-  transition: opacity 0.4s, filter 0.4s, background-color 0.25s, align-items 0.35s ease;
+  filter: blur(var(--v14-dof-blur, 0px)) !important;
+  opacity: var(--v14-dof-opacity, 1) !important;
+  transition:
+    opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease;
 }
 
-/* Disable AMLL's additive plus-lighter blend mode across ALL backdrop styles so white text,
-   soft bloom, and dark readability drop-shadows stay razor-crisp over light blurred/acrylic wallpapers */
+/* Smoothly remove depth-of-field blur when user hovers or scrolls to browse & pick lines */
+.lyrics-stage.dof-enabled:hover .FmKaba_lyricLineWrapper,
+.lyrics-stage.dof-enabled.is-browsing .FmKaba_lyricLineWrapper {
+  filter: blur(0px) !important;
+  opacity: 0.92 !important;
+}
+.lyrics-stage.dof-enabled:hover .FmKaba_lyricLineWrapper.v14-group-active,
+.lyrics-stage.dof-enabled.is-browsing .FmKaba_lyricLineWrapper.v14-group-active {
+  opacity: 1 !important;
+}
+
+/* Disable AMLL's additive plus-lighter blend mode & enforce STRICT SINGLE-LAYER DOM rendering
+   (Section 2.3.1: eliminates 1-2px stacked-layer ghosting during micro-lift & sweep!) */
 .lyrics-stage .amll-lyric-player,
 .lyrics-stage .FmKaba_lyricMainLineBright,
 .lyrics-stage .FmKaba_lyricMainLineDim {
   mix-blend-mode: normal !important;
 }
 
+.lyrics-stage .FmKaba_lyricMainLineDim {
+  display: none !important;
+}
+
+.lyrics-stage .FmKaba_lyricMainLineBright {
+  opacity: 1 !important;
+}
+
+/* Zero text-shadow on lyric lines & transparent-fill word spans (prevents shadow bleed-through ghosting).
+   Lightweight readability & white glow live strictly as outer-container filter: drop-shadow! */
 .lyrics-stage .FmKaba_lyricLine {
-  text-shadow:
-    0 2px var(--shadow-blur) rgba(0, 0, 0, var(--shadow-alpha)),
-    0 0 var(--shadow-spread) rgba(0, 0, 0, calc(var(--shadow-alpha) * 0.78));
+  text-shadow: none !important;
+  filter:
+    drop-shadow(0 0 6px rgba(255, 255, 255, var(--v14-glow-alpha, 0)))
+    drop-shadow(0 1px 4px rgba(0, 0, 0, calc(var(--shadow-alpha) * 0.45)));
+  transition: filter 360ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
 }
 
-/* v1.2 FIX (Section 2.3.1, Fig 3):
-   Brighten active sub-lyrics (x-bg & overlapping duet lines) from AMLL's dim 0.40 up to 0.82-0.84
-   so main (1.0) and sub (0.84) read clearly side-by-side! */
+.lyrics-stage .FmKaba_lyricMainLine span {
+  text-shadow: none !important;
+  will-change: transform;
+}
+
+/* v1.4 Dual-Vocal Background Harmony (x-bg) synced with parent main line lifecycle:
+   Stays fully visible while its parent main line is active (unsung grey -> sweeping -> lit),
+   then fades out smoothly together when the parent main line finishes and moves on. */
+.lyrics-stage .amll-lyric-player .FmKaba_bgWrapper {
+  margin-top: 4px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateY(4px);
+  transition:
+    opacity 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 380ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+.lyrics-stage .amll-lyric-player .FmKaba_bgWrapper.v14-bg-visible,
+.lyrics-stage .amll-lyric-player .FmKaba_bgWrapper.FmKaba_bgWrapperHidden.v14-bg-visible,
+.lyrics-stage:hover .amll-lyric-player .FmKaba_lyricLineWrapper.v14-group-active .FmKaba_bgWrapper,
+.lyrics-stage.is-browsing .amll-lyric-player .FmKaba_lyricLineWrapper.v14-group-active .FmKaba_bgWrapper {
+  visibility: visible !important;
+  pointer-events: auto !important;
+  position: relative !important;
+  top: auto !important;
+  bottom: auto !important;
+  left: 0 !important;
+  width: 100% !important;
+  opacity: 1 !important;
+  transform: translateY(0) !important;
+}
+
 .lyrics-stage .FmKaba_lyricBgLine {
-  opacity: 0.44 !important;
-  transition: opacity 0.28s ease, background-color 0.25s, box-shadow 0.25s;
+  font-size: max(calc(var(--amll-lp-font-size, 26px) * 0.75), 16px) !important;
+  line-height: 1.24 !important;
+  color: rgba(255, 255, 255, 0.37) !important;
+  opacity: 1 !important;
+  transition: filter 360ms cubic-bezier(0.22, 1, 0.36, 1), background-color 220ms ease;
 }
 
-.lyrics-stage .FmKaba_lyricBgLine.FmKaba_active,
-.lyrics-stage .FmKaba_lyricBgLine.FmKaba_gradientMask,
-.lyrics-stage .FmKaba_lyricBgLine.v12-line-singing {
-  opacity: 0.84 !important;
+.lyrics-stage .FmKaba_lyricBgLine .FmKaba_lyricMainLine {
+  padding: 1em !important;
 }
 
-/* v1.2.1 FIX (Fig 1 & Fig 2):
-   1. Neutralize AMLL's single-character emphasize scale/float distortion on sustained >=1000ms words (e.g. "穷")
-      so all words stay cleanly aligned on the exact same baseline with zero ghosting.
-   2. Enforce uniform dimmed opacity (0.22) on ALL inactive lines outside AMLL's ±2 brightness window
-      (both past lines at top AND far upcoming lines at bottom) so top/bottom lines never turn solid bright white! */
 .lyrics-stage .FmKaba_emphasize,
 .lyrics-stage .FmKaba_emphasize > span {
   transform: none !important;
   backface-visibility: visible !important;
 }
 
-.lyrics-stage .FmKaba_lyricLine:not(.FmKaba_gradientMask):not(.v12-line-singing) > .FmKaba_lyricMainLine:not(.FmKaba_lyricMainLineBright):not(.FmKaba_lyricMainLineDim) {
-  opacity: 0.22 !important;
-}
-
-.lyrics-stage .FmKaba_lyricLine.v12-line-singing > .FmKaba_lyricMainLineBright {
+/* Uniform restrained dimming for ALL inactive single-layer lines (past & upcoming) matching Fig 12 */
+.lyrics-stage .FmKaba_lyricLine:not(.v14-line-active):not(.v12-line-singing) > .FmKaba_lyricMainLineBright,
+.lyrics-stage .FmKaba_lyricLine:not(.v14-line-active):not(.v12-line-singing) > .FmKaba_lyricMainLine {
+  color: rgba(255, 255, 255, 0.52) !important;
   opacity: 1 !important;
 }
 
-.lyrics-stage .FmKaba_lyricLine.v12-line-singing > .FmKaba_lyricMainLineDim {
-  opacity: 0 !important;
+.lyrics-stage .FmKaba_lyricBgLine:not(.v14-line-active):not(.v12-line-singing) > .FmKaba_lyricMainLineBright,
+.lyrics-stage .FmKaba_lyricBgLine:not(.v14-line-active):not(.v12-line-singing) > .FmKaba_lyricMainLine {
+  color: rgba(255, 255, 255, 0.37) !important;
+  opacity: 1 !important;
 }
 
-/* ==================== SCREEN-SIDE MIRROR ALIGNMENT (v1.2) ====================
-   - Left half of screen  (.align-left) : Main lyrics LEFT,  Sub-lyrics (BG / Duet) RIGHT
-   - Right half of screen (.align-right): Main lyrics RIGHT, Sub-lyrics (BG / Duet) LEFT
-   - Centered             (.align-center): All centered */
+/* ==================== v1.4 DUAL-VOCAL OPPOSING ALIGNMENT & MANUAL LOCK ====================
+   - align-mode-auto + align-right (Fig 12): Primary vocal RIGHT, Duet (v2) & x-bg LEFT (v2's x-bg RIGHT)
+   - align-mode-auto + align-left          : Primary vocal LEFT,  Duet (v2) & x-bg RIGHT (v2's x-bg LEFT)
+   - align-mode-fixed                      : All vocals strictly follow user's chosen left/center/right lock */
 
-.lyrics-stage.align-left .FmKaba_lyricLineWrapper {
+/* Auto Mode: Left Dock (Main LEFT, Duet/x-bg RIGHT) */
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricLineWrapper {
   align-items: flex-start !important;
 }
-.lyrics-stage.align-left .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
   text-align: left !important;
   transform-origin: 0% 50% !important;
 }
-.lyrics-stage.align-left .FmKaba_isDuetWrapper {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_isDuetWrapper {
   align-items: flex-end !important;
 }
-.lyrics-stage.align-left .FmKaba_lyricDuetLine,
-.lyrics-stage.align-left .FmKaba_lyricBgLine {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricDuetLine,
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricBgLine {
   text-align: right !important;
   transform-origin: 100% 50% !important;
 }
-.lyrics-stage.align-left .FmKaba_bgWrapper {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_bgWrapper {
   align-self: stretch !important;
   align-items: flex-end !important;
   transform-origin: 100% 0% !important;
 }
-.lyrics-stage.align-left .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
-.lyrics-stage.align-left .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_isDuetWrapper .FmKaba_bgWrapper {
+  align-items: flex-start !important;
+  transform-origin: 0% 0% !important;
+}
+.lyrics-stage.align-mode-auto.align-left .FmKaba_isDuetWrapper .FmKaba_lyricBgLine {
+  text-align: left !important;
+  transform-origin: 0% 50% !important;
+}
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
   text-align: end;
 }
-.lyrics-stage.align-left .FmKaba_interludeDots {
+.lyrics-stage.align-mode-auto.align-left .FmKaba_isDuetWrapper .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+  text-align: start;
+}
+.lyrics-stage.align-mode-auto.align-left .FmKaba_interludeDots {
   left: 0 !important;
   right: auto !important;
 }
 
-.lyrics-stage.align-right .FmKaba_lyricLineWrapper {
+/* Auto Mode: Right Dock (Main RIGHT, Duet/x-bg LEFT — matches Fig 12 1:1) */
+.lyrics-stage.align-mode-auto.align-right .amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+  padding-right: 0.2em !important;
+  padding-left: 8% !important;
+}
+.lyrics-stage.align-mode-auto.align-right .amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricDuetLine,
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricBgLine {
+  padding-left: 0.2em !important;
+  padding-right: 8% !important;
+}
+.lyrics-stage.align-mode-auto.align-left .amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+  padding-left: 0.2em !important;
+  padding-right: 8% !important;
+}
+.lyrics-stage.align-mode-auto.align-left .amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricDuetLine,
+.lyrics-stage.align-mode-auto.align-left .FmKaba_lyricBgLine {
+  padding-right: 0.2em !important;
+  padding-left: 8% !important;
+}
+.lyrics-stage.align-mode-fixed .amll-lyric-player.FmKaba_hasDuetLine .FmKaba_lyricLine {
+  padding-left: 0.2em !important;
+  padding-right: 0.2em !important;
+}
+
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricLineWrapper {
   align-items: flex-end !important;
 }
-.lyrics-stage.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) {
   text-align: right !important;
   transform-origin: 100% 50% !important;
 }
-.lyrics-stage.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) .FmKaba_lyricMainLine span {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricLine:not(.FmKaba_lyricDuetLine):not(.FmKaba_lyricBgLine) .FmKaba_lyricMainLine span {
   text-align: end;
 }
-.lyrics-stage.align-right .FmKaba_isDuetWrapper {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_isDuetWrapper {
   align-items: flex-start !important;
 }
-.lyrics-stage.align-right .FmKaba_lyricDuetLine,
-.lyrics-stage.align-right .FmKaba_lyricBgLine {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricDuetLine,
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricBgLine {
   text-align: left !important;
   transform-origin: 0% 50% !important;
 }
-.lyrics-stage.align-right .FmKaba_bgWrapper {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_bgWrapper {
   align-self: stretch !important;
   align-items: flex-start !important;
   transform-origin: 0% 0% !important;
 }
-.lyrics-stage.align-right .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
-.lyrics-stage.align-right .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_isDuetWrapper .FmKaba_bgWrapper {
+  align-items: flex-end !important;
+  transform-origin: 100% 0% !important;
+}
+.lyrics-stage.align-mode-auto.align-right .FmKaba_isDuetWrapper .FmKaba_lyricBgLine {
+  text-align: right !important;
+  transform-origin: 100% 50% !important;
+}
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricDuetLine .FmKaba_lyricMainLine span,
+.lyrics-stage.align-mode-auto.align-right .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
   text-align: start;
 }
-.lyrics-stage.align-right .FmKaba_interludeDots {
+.lyrics-stage.align-mode-auto.align-right .FmKaba_isDuetWrapper .FmKaba_lyricBgLine .FmKaba_lyricMainLine span {
+  text-align: end;
+}
+.lyrics-stage.align-mode-auto.align-right .FmKaba_interludeDots {
+  left: auto !important;
+  right: 0 !important;
+}
+
+/* Fixed Alignment Lock Modes (user explicitly chose Left / Right / Center) */
+.lyrics-stage.align-mode-fixed.align-left .FmKaba_lyricLineWrapper,
+.lyrics-stage.align-mode-fixed.align-left .FmKaba_isDuetWrapper,
+.lyrics-stage.align-mode-fixed.align-left .FmKaba_bgWrapper {
+  align-items: flex-start !important;
+  align-self: stretch !important;
+}
+.lyrics-stage.align-mode-fixed.align-left .FmKaba_lyricLine {
+  text-align: left !important;
+  transform-origin: 0% 50% !important;
+}
+.lyrics-stage.align-mode-fixed.align-left .FmKaba_interludeDots {
+  left: 0 !important;
+  right: auto !important;
+}
+
+.lyrics-stage.align-mode-fixed.align-right .FmKaba_lyricLineWrapper,
+.lyrics-stage.align-mode-fixed.align-right .FmKaba_isDuetWrapper,
+.lyrics-stage.align-mode-fixed.align-right .FmKaba_bgWrapper {
+  align-items: flex-end !important;
+  align-self: stretch !important;
+}
+.lyrics-stage.align-mode-fixed.align-right .FmKaba_lyricLine {
+  text-align: right !important;
+  transform-origin: 100% 50% !important;
+}
+.lyrics-stage.align-mode-fixed.align-right .FmKaba_interludeDots {
   left: auto !important;
   right: 0 !important;
 }
 
 .lyrics-stage.align-center .FmKaba_lyricLineWrapper,
+.lyrics-stage.align-center .FmKaba_isDuetWrapper,
 .lyrics-stage.align-center .FmKaba_bgWrapper {
   align-items: center !important;
+  align-self: stretch !important;
   text-align: center !important;
 }
 .lyrics-stage.align-center .FmKaba_lyricLine {
@@ -214,33 +349,53 @@ body,
   transform-origin: center center !important;
 }
 
-/* Three-tier typography: Original -> Romaji -> Chinese Translation
-   Dim sublines cleanly on inactive lines (matching dimmed main lyrics at top/bottom), brighten on active lines */
+/* v1.4 Three-Tier Typography:
+   - Tier 2 ([data-amll-role='translation']): Official Transliteration / Phonetic / Romaji
+     48%-55% of main font size (52%), font-weight 600, tight 4px-5px spacing, inherits vocal alignment
+   - Tier 3 ([data-amll-role='romanization']): Optional Chinese Translation */
 .lyrics-stage [data-amll-role='translation'] {
-  font-size: max(0.56em, 13px) !important;
-  font-weight: 600;
-  opacity: 0.28 !important;
-  margin-top: 0.14em;
-  line-height: 1.38 !important;
-  letter-spacing: 0.01em;
+  width: 100%;
+  text-align: inherit !important;
+  font-size: max(calc(var(--amll-lp-font-size, 26px) * 0.52), 12px) !important;
+  font-weight: 600 !important;
+  color: rgba(255, 255, 255, 0.94);
+  opacity: 0.42 !important;
+  margin-top: 5px !important;
+  line-height: 1.32 !important;
+  letter-spacing: 0.005em;
+  transition: opacity 280ms ease;
+}
+
+.lyrics-stage .FmKaba_lyricBgLine [data-amll-role='translation'] {
+  font-size: max(calc(var(--amll-lp-font-size, 26px) * 0.48), 11.5px) !important;
+  margin-top: 4px !important;
 }
 
 .lyrics-stage [data-amll-role='romanization'] {
-  font-size: max(0.49em, 12px) !important;
-  font-weight: 400;
-  opacity: 0.24 !important;
-  margin-top: 0.12em;
-  line-height: 1.42 !important;
+  width: 100%;
+  text-align: inherit !important;
+  font-size: max(calc(var(--amll-lp-font-size, 26px) * 0.48), 11.5px) !important;
+  font-weight: 400 !important;
+  color: rgba(255, 255, 255, 0.88);
+  opacity: 0.36 !important;
+  margin-top: 3px !important;
+  line-height: 1.38 !important;
+  transition: opacity 280ms ease;
 }
 
-.lyrics-stage .FmKaba_lyricLine.FmKaba_gradientMask [data-amll-role='translation'],
+.lyrics-stage .FmKaba_lyricLine.v14-line-active [data-amll-role='translation'],
 .lyrics-stage .FmKaba_lyricLine.v12-line-singing [data-amll-role='translation'] {
-  opacity: 0.92 !important;
+  opacity: 0.90 !important;
 }
 
-.lyrics-stage .FmKaba_lyricLine.FmKaba_gradientMask [data-amll-role='romanization'],
+.lyrics-stage .FmKaba_lyricBgLine.v14-line-active [data-amll-role='translation'],
+.lyrics-stage .FmKaba_lyricBgLine.v12-line-singing [data-amll-role='translation'] {
+  opacity: 0.82 !important;
+}
+
+.lyrics-stage .FmKaba_lyricLine.v14-line-active [data-amll-role='romanization'],
 .lyrics-stage .FmKaba_lyricLine.v12-line-singing [data-amll-role='romanization'] {
-  opacity: 0.88 !important;
+  opacity: 0.84 !important;
 }
 
 /* NOTE: filter: drop-shadow() intentionally REMOVED (Section 2.3.2); soft multi-layer text-shadow
@@ -262,11 +417,11 @@ body,
 }
 
 .smooth-lyrics-pad-top {
-  height: 34vh;
+  height: 50%;
 }
 
 .smooth-lyrics-pad-bottom {
-  height: 52vh;
+  height: 50%;
 }
 
 .smooth-line {
@@ -278,10 +433,12 @@ body,
     0 0 var(--shadow-spread) rgba(0, 0, 0, calc(var(--shadow-alpha) * 0.8));
 }
 
-.smooth-lyrics-scroll.align-left .smooth-line.is-main { text-align: left; }
-.smooth-lyrics-scroll.align-left .smooth-line.is-sub { text-align: right; }
-.smooth-lyrics-scroll.align-right .smooth-line.is-main { text-align: right; }
-.smooth-lyrics-scroll.align-right .smooth-line.is-sub { text-align: left; }
+.smooth-lyrics-scroll.align-mode-auto.align-left .smooth-line.is-main { text-align: left; }
+.smooth-lyrics-scroll.align-mode-auto.align-left .smooth-line.is-sub { text-align: right; }
+.smooth-lyrics-scroll.align-mode-auto.align-right .smooth-line.is-main { text-align: right; }
+.smooth-lyrics-scroll.align-mode-auto.align-right .smooth-line.is-sub { text-align: left; }
+.smooth-lyrics-scroll.align-mode-fixed.align-left .smooth-line { text-align: left; }
+.smooth-lyrics-scroll.align-mode-fixed.align-right .smooth-line { text-align: right; }
 .smooth-lyrics-scroll.align-center .smooth-line { text-align: center; }
 
 .smooth-line.is-bg {
@@ -607,6 +764,72 @@ body,
 @keyframes fadeInScrim {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+/* ==================== v1.4 BOTTOM-LEFT MEDIA TRANSPORT CAPSULE (HOVER-REVEALED) ==================== */
+
+.media-transport-dock {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(6px);
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.media-transport-dock.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.media-transport-dock.is-visible.is-disabled {
+  opacity: 0.42;
+}
+
+.media-transport-capsule {
+  height: 31px;
+  padding: 0 5px;
+  gap: 2px;
+  cursor: default;
+}
+
+.transport-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 140ms ease, transform 100ms ease, color 140ms ease;
+}
+
+.transport-btn.is-primary {
+  width: 26px;
+  height: 24px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.transport-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.transport-btn:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+.transport-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ==================== BOTTOM-RIGHT QUICK CONTROLS ==================== */
@@ -1503,24 +1726,22 @@ body,
 }
 
 .settings-app-logo {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: linear-gradient(135deg, var(--accent-color) 0%, #fb5168 100%);
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.28);
   flex-shrink: 0;
 }
 
-.settings-app-logo-glyph {
-  color: #ffffff;
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1;
-  letter-spacing: -0.04em;
-  font-family: 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+.settings-app-logo-img {
+  width: 24px;
+  height: 24px;
+  display: block;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
 }
 
 .settings-tabs {

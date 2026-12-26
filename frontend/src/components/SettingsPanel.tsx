@@ -332,6 +332,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 ))}
               </div>
 
+              <div className="setting-row compact">
+                <div className="setting-meta">
+                  <div className="setting-title">渲染刷新率模式</div>
+                  <div className="setting-desc">
+                    60Hz 降低显卡占用；120Hz 释放高刷屏超细腻逐字扫光与弹簧滚动
+                  </div>
+                </div>
+                <div className="mini-seg" role="group" aria-label="渲染刷新率模式">
+                  <button
+                    type="button"
+                    data-fps-mode="60"
+                    className={(config.frameRateMode ?? 60) === 60 ? 'active' : ''}
+                    onClick={() => patch({ frameRateMode: 60 })}
+                  >
+                    60Hz
+                  </button>
+                  <button
+                    type="button"
+                    data-fps-mode="120"
+                    className={config.frameRateMode === 120 ? 'active' : ''}
+                    onClick={() => patch({ frameRateMode: 120 })}
+                  >
+                    120Hz
+                  </button>
+                </div>
+              </div>
+
               <div className="slider-row">
                 <div className="slider-label">
                   <span>全局延迟微调（默认 0ms 已校准）</span>
@@ -721,7 +748,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
             </section>
 
-            <section className="settings-card danger-zone">
+            <section className="settings-card">
               <div className="settings-card-head">
                 <h4>重置与恢复</h4>
                 <span className="settings-card-sub">恢复全部设置至出厂默认值</span>
@@ -733,7 +760,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
                 <button
                   type="button"
-                  className="mini-action danger"
+                  className="mini-action"
                   onClick={() => setConfirmMode('reset-all')}
                 >
                   <RotateCcw size={13} /> 重置所有设置
@@ -792,7 +819,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           onMouseDown={(e) => e.target === e.currentTarget && setConfirmMode('none')}
         >
           <div className="confirm-card settings-dialog-card">
-            <div className="confirm-title danger-text">
+            <div className="confirm-title">
               <AlertTriangle size={16} /> 确认重置所有设置？
             </div>
             <p className="confirm-text">
@@ -808,7 +835,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </button>
               <button
                 type="button"
-                className="mini-action danger"
+                className="mini-action primary"
                 onClick={handleConfirmResetAll}
               >
                 确认重置

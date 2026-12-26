@@ -136,7 +136,12 @@ export const SettingsWindowApp: React.FC = () => {
       <header className="settings-chrome-bar">
         <div className="settings-chrome-left">
           <div className="settings-app-logo" aria-label="Apple Music 桌面歌词设置">
-            <span className="settings-app-logo-glyph">L</span>
+            <img
+              className="settings-app-logo-img"
+              src="./logo-l.png"
+              alt="L"
+              draggable={false}
+            />
           </div>
 
           <nav className="settings-tabs" role="tablist" aria-label="设置分类">
