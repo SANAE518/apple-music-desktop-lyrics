@@ -1,6 +1,30 @@
-# Apple Music Desktop Lyrics (Windows 11 · v1.5.0)
+<div align="center">
 
-轻量级、高颜值、低占用的 Windows 11 **Apple Music 桌面歌词提取与展示器**。单文件无黑框 `.exe` 双击即用，严格仅监听 Windows 版 Apple Music 会话（绝不误抓浏览器或其他播放器），1:1 还原 Apple Music 原生双声部逐字扫光、阶梯景深模糊与弹簧排版，支持高刷 120Hz、一键自动更新与本地延迟自适应校准。
+<img src="frontend/public/logo-full.png" alt="Apple Music 桌面歌词 Logo" width="112" height="112" />
+
+<h1>Apple Music 桌面歌词 v1.5.0</h1>
+
+<p><strong>Windows 11 原生级 Apple Music 桌面歌词提取与双声部逐字展示器</strong></p>
+
+<p>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-8AC04B?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/Stack-.NET%2010%20%2B%20React%2019-027DFD?style=flat-square&logo=dotnet&logoColor=white" alt="Stack" />
+  <br />
+  <img src="https://img.shields.io/badge/License-MIT%20(Zero%20GPL)-5CB85C?style=flat-square" alt="License" />
+  <a href="https://github.com/SANAE518/apple-music-desktop-lyrics/releases/tag/v1.5.0">
+    <img src="https://img.shields.io/badge/Release-v1.5.0-007EC6?style=flat-square" alt="Release" />
+  </a>
+</p>
+
+<p><em>单文件便携 <code>.exe</code> · 零黑框 · 零快捷键冲突 · 严格仅监听 Apple Music · 60Hz / 120Hz 高刷</em></p>
+
+</div>
+
+---
+
+## 简介
+
+**Apple Music 桌面歌词** `v1.5.0` 是一款专为 Windows 11 打造的轻量级、低占用桌面歌词伴侣，基于 `.NET 10` WinForms + `WebView2` 与 `React 19` 构建，编译产出独立单文件便携版 `.exe`（免安装运行时、无黑框闪烁）。它严格按会话 ID 仅监听 Windows 版 Apple Music（绝不误抓浏览器或其他播放器），1:1 还原 Apple Music 原生 `ttm:agent` 对唱与 `x-bg` 副歌词逐字扫光、50% 垂直居中与阶梯景深模糊，同时完整兼容纯逐行歌词，内置 60Hz/120Hz 高刷切换、安全官方登录、WASAPI 本地延迟自适应学习与 GitHub 一键自动更新。
 
 ---
 
