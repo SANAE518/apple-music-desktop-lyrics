@@ -87,10 +87,11 @@ body,
   transition: opacity 0.4s, filter 0.4s, background-color 0.25s, align-items 0.35s ease;
 }
 
-/* Disable plus-lighter in Clear mode so white text + soft shadow stay razor-crisp over bright wallpapers */
-.lyrics-stage.backdrop-clear .amll-lyric-player,
-.lyrics-stage.backdrop-clear .FmKaba_lyricMainLineBright,
-.lyrics-stage.backdrop-clear .FmKaba_lyricMainLineDim {
+/* Disable AMLL's additive plus-lighter blend mode across ALL backdrop styles so white text,
+   soft bloom, and dark readability drop-shadows stay razor-crisp over light blurred/acrylic wallpapers */
+.lyrics-stage .amll-lyric-player,
+.lyrics-stage .FmKaba_lyricMainLineBright,
+.lyrics-stage .FmKaba_lyricMainLineDim {
   mix-blend-mode: normal !important;
 }
 

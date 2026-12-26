@@ -42,47 +42,114 @@ interface InternalAmllGroup {
 }
 
 /**
- * Neutralizes AMLL's emphasize Web Animations (`emphasize-word-*` scale/translate/textShadow)
- * on sustained >=1000ms CJK words (e.g. "穷") which otherwise cause vertical misalignment,
- * awkward oversizing, and double-shadow/mask ghosting against neighboring glyphs!
+ * Patches AMLL's static `LyricLineBase.shouldEmphasize` to always return `false`.
+ * AMLL triggers emphasize mode on any CJK word >= 1000ms (e.g., sustained "穷" / "黑"),
+ * wrapping it in nested `.FmKaba_emphasize > span` elements and attaching `emphasize-word-*`
+ * Web Animations (`composite: "replace"` on `textShadow`, scale/float distortion) that
+ * `LyricLineEl.enable()` re-plays whenever the line becomes active. Disabling it at the class
+ * level ensures EVERY word shares the exact same flat DOM structure and smooth float baseline.
  */
-function stripEmphasizeArtifacts(w: InternalAmllWord, el: HTMLElement): void {
-  if (el.dataset.v12NoEmp === '1') return;
-  el.dataset.v12NoEmp = '1';
+function disableAmllEmphasize(player: LyricPlayer): void {
+  const internalPlayer = player as unknown as { currentLyricGroups?: InternalAmllGroup[] };
+  let groups = internalPlayer.currentLyricGroups;
+  let probed = false;
 
-  if (w.elementAnimations && w.elementAnimations.length > 0) {
-    for (let j = 0; j < w.elementAnimations.length; j++) {
-      const anim = w.elementAnimations[j];
-      if (anim && anim.id && anim.id.startsWith('emphasize-word')) {
-        try {
-          anim.cancel();
-        } catch {
-          // Ignore already-canceled animations
-        }
-      }
+  if (!groups || groups.length === 0) {
+    try {
+      player.setLyricLines(
+        [
+          {
+            startTime: 0,
+            endTime: 10,
+            words: [{ startTime: 0, endTime: 10, word: ' ' }],
+            translatedLyric: '',
+            romanLyric: '',
+            isBG: false,
+            isDuet: false,
+          },
+        ],
+        0
+      );
+      groups = internalPlayer.currentLyricGroups;
+      probed = true;
+    } catch {
+      // Ignore probe failure
     }
   }
 
-  if (w.subElements && w.subElements.length > 0) {
-    for (let j = 0; j < w.subElements.length; j++) {
-      const sub = w.subElements[j];
-      sub.style.transform = 'none';
-      sub.style.textShadow = 'inherit';
+  const lineCtor = groups?.[0]?.mainLine?.constructor;
+  const baseCtor = lineCtor ? (Object.getPrototypeOf(lineCtor) as { shouldEmphasize?: () => boolean } | null) : null;
+  if (baseCtor && typeof baseCtor.shouldEmphasize === 'function') {
+    baseCtor.shouldEmphasize = () => false;
+  }
+
+  if (probed) {
+    try {
+      player.setLyricLines([], 0);
+    } catch {
+      // Ignore probe cleanup failure
     }
   }
 }
 
 /**
- * v1.2.1 Deterministic Concurrent Word-Progress & Uniform Dimming Driver:
+ * Defense-in-depth sanitizer: if any `.FmKaba_emphasize` element or `emphasize-word*` Web Animation
+ * ever slips through, cancel AND permanently remove it from `w.elementAnimations` so AMLL's
+ * `LyricLineEl.enable()` / `resume()` can NEVER re-play it, and flatten nested char spans.
+ */
+function purgeEmphasizeArtifacts(w: InternalAmllWord, el: HTMLElement): void {
+  if (w.elementAnimations && w.elementAnimations.length > 0) {
+    for (let j = w.elementAnimations.length - 1; j >= 0; j--) {
+      const anim = w.elementAnimations[j];
+      if (anim && anim.id && anim.id.includes('emphasize')) {
+        try {
+          anim.cancel();
+        } catch {
+          // Ignore already-canceled animations
+        }
+        w.elementAnimations.splice(j, 1);
+      }
+    }
+  }
+
+  if (w.shouldEmphasize || el.classList.contains('FmKaba_emphasize')) {
+    w.shouldEmphasize = false;
+    el.classList.remove('FmKaba_emphasize');
+    if (typeof el.getAnimations === 'function') {
+      const activeAnims = el.getAnimations({ subtree: true });
+      for (let j = 0; j < activeAnims.length; j++) {
+        if (activeAnims[j].id && activeAnims[j].id.includes('emphasize')) {
+          try {
+            activeAnims[j].cancel();
+          } catch {
+            // Ignore already-canceled animations
+          }
+        }
+      }
+    }
+    if (w.subElements && w.subElements.length > 0) {
+      el.textContent = w.word.trim();
+      w.subElements = [];
+    }
+  }
+}
+
+/**
+ * v1.2.2 Deterministic Concurrent Word-Progress & Uniform Dimming Driver:
  *   1. Fixes Fig 1 (top/bottom far-away lines turning bright white):
  *      Never overwrites inactive lines with hardcoded alpha=1 masks; clears inline word styles when
- *      !isSinging so AMLL's brightness window & CSS uniform dimming keep EVERY inactive line consistently dim!
- *   2. Fixes Fig 2 (sustained words >=1000ms like "穷" ghosting/jumping/half-lit):
- *      Cancels AMLL emphasize distortion, drives every word cleanly via:
- *        - p <= 0:     maskImage='none', opacity='0.42' (clean dim un-sung glyph)
- *        - 0 < p < 1:  smooth soft-edge horizontal gradient mask sweeping 0% -> 100%
- *        - p >= 1:     maskImage='none', opacity='1' (100% crisp solid white — impossible to freeze half-lit!)
- *   3. Drives mainLine & bgLine concurrently with soft non-clipped multi-layer text-shadow glow.
+ *      !isSinging so AMLL's brightness window & CSS uniform dimming keep EVERY inactive line consistently dim.
+ *   2. Fixes sustained >=1000ms single-character bug ("穷", "黑"):
+ *      - `LyricLineBase.shouldEmphasize` is disabled at mount AND `purgeEmphasizeArtifacts` permanently
+ *        strips any emphasize animation from `w.elementAnimations`.
+ *      - Guards against AMLL `CalcMaskAnimator.apply()` stomping inline `maskImage` on ResizeObserver.
+ *      - Uses unscaled `el.clientWidth` / `el.clientHeight` (immune to `.FmKaba_lyricLine` scale(0.97)).
+ *      - Clean 3-state wipe:
+ *          p <= 0:    maskImage='none', opacity=dimAlpha (clean uniform dim)
+ *          0 < p < 1: smooth soft-edge horizontal gradient mask sweeping 0% -> 100%
+ *          p >= 1:    maskImage='none', opacity='1' (100% crisp solid white)
+ *   3. Drives mainLine & bgLine concurrently with soft non-clipped multi-layer text-shadow glow
+ *      that preserves the full black readability shadow contour at all times.
  */
 function driveLineWordsConcurrent(
   lineEl: InternalAmllLineEl | undefined,
@@ -107,37 +174,29 @@ function driveLineWordsConcurrent(
 
   lineEl.element.classList.toggle('v12-line-singing', isOwnWindow);
 
-  // Strip emphasize animations & CalcMaskAnimator inline masks once on every connected line
-  const wasCleaned = lineEl.element.dataset.v12Init === '1';
-  if (!wasCleaned) {
-    lineEl.element.dataset.v12Init = '1';
-    for (let i = 0; i < words.length; i++) {
-      const el = words[i].mainElement;
-      if (!el) continue;
-      stripEmphasizeArtifacts(words[i], el);
-      el.style.maskImage = 'none';
-      el.style.webkitMaskImage = 'none';
-      el.style.maskPosition = '';
-      el.style.webkitMaskPosition = '';
-    }
-  }
-
-  const wasDriven = lineEl.element.dataset.v12Driven === '1';
-  if (!isSinging && !wasDriven) return;
-
+  // Strip emphasize animations & CalcMaskAnimator inline masks whenever AMLL re-applies them
   if (!isSinging) {
+    const wasDriven = lineEl.element.dataset.v12Driven === '1';
+    const needsClean = lineEl.element.dataset.v12Init !== '1' || wasDriven || words[0].mainElement?.style.maskImage !== 'none';
+    if (!needsClean) return;
+
+    lineEl.element.dataset.v12Init = '1';
     lineEl.element.dataset.v12Driven = '0';
     for (let i = 0; i < words.length; i++) {
       const el = words[i].mainElement;
       if (!el) continue;
-      if (el.dataset.v12State !== 'idle') {
+      purgeEmphasizeArtifacts(words[i], el);
+      if (el.dataset.v12State !== 'idle' || el.style.maskImage !== 'none') {
         el.dataset.v12State = 'idle';
         el.dataset.v12Glow = '0';
         el.dataset.v12Pos = '';
+        el.dataset.v12MaskGrad = '';
         el.style.maskImage = 'none';
         el.style.webkitMaskImage = 'none';
         el.style.maskPosition = '';
         el.style.webkitMaskPosition = '';
+        el.style.maskSize = '';
+        el.style.webkitMaskSize = '';
         el.style.opacity = '';
         el.style.textShadow = '';
       }
@@ -145,6 +204,7 @@ function driveLineWordsConcurrent(
     return;
   }
 
+  lineEl.element.dataset.v12Init = '1';
   lineEl.element.dataset.v12Driven = '1';
   const dimAlpha = isSubLine ? 0.46 : 0.40;
   const glowScale = isSubLine ? 0.78 : 1.0;
@@ -153,56 +213,66 @@ function driveLineWordsConcurrent(
     const w = words[i];
     const el = w.mainElement;
     if (!el) continue;
-    stripEmphasizeArtifacts(w, el);
+    purgeEmphasizeArtifacts(w, el);
 
     const dur = Math.max(1, w.endTime - w.startTime);
     const p = Math.max(0, Math.min(1, (currentMs - w.startTime) / dur));
 
     if (p <= 0) {
       // Unsung word in active line: crisp uniform dim without any mask seam
-      if (el.dataset.v12State !== 'unsung') {
+      if (el.dataset.v12State !== 'unsung' || el.style.maskImage !== 'none') {
         el.dataset.v12State = 'unsung';
         el.dataset.v12Pos = '';
+        el.dataset.v12MaskGrad = '';
         el.style.maskImage = 'none';
         el.style.webkitMaskImage = 'none';
+        el.style.maskPosition = '';
+        el.style.webkitMaskPosition = '';
         el.style.opacity = String(dimAlpha);
       }
     } else if (p >= 1) {
       // Fully sung word: completely unmasked 100% solid white (ZERO chance of half-lit or clip!)
-      if (el.dataset.v12State !== 'done') {
+      if (el.dataset.v12State !== 'done' || el.style.maskImage !== 'none') {
         el.dataset.v12State = 'done';
         el.dataset.v12Pos = '';
+        el.dataset.v12MaskGrad = '';
         el.style.maskImage = 'none';
         el.style.webkitMaskImage = 'none';
+        el.style.maskPosition = '';
+        el.style.webkitMaskPosition = '';
         el.style.opacity = '1';
       }
     } else {
-      // Actively wiping word (0 < p < 1): smooth soft-edge horizontal gradient
+      // Actively wiping word (0 < p < 1): smooth soft-edge horizontal gradient using UNSCALED clientWidth/clientHeight
+      const clientW = el.clientWidth;
+      const clientH = el.clientHeight;
       let pad = w.padding;
       let textW = w.width;
       let textH = w.height;
-      if (textW <= 0 || textH <= 0 || el.dataset.v12Measured !== '1') {
+      const sizeKey = `${clientW}x${clientH}`;
+      if (clientW > 0 && (textW <= 0 || textH <= 0 || el.dataset.v12SizeKey !== sizeKey)) {
         const cs = getComputedStyle(el);
         pad = Number.parseFloat(cs.paddingLeft) || 0;
-        const rect = el.getBoundingClientRect();
-        textW = Math.max(4, rect.width - pad * 2);
-        textH = Math.max(12, rect.height - pad * 2);
+        textW = Math.max(4, clientW - pad * 2);
+        textH = Math.max(12, clientH - pad * 2);
         w.padding = pad;
         w.width = textW;
         w.height = textH;
-        el.dataset.v12Measured = '1';
+        el.dataset.v12SizeKey = sizeKey;
       }
 
-      const elW = textW + pad * 2;
+      const elW = Math.max(4, textW + pad * 2);
       const fadeW = Math.max(6, Math.min(textH * 0.42, textW * 0.65));
       const geomKey = `${Math.round(elW)}:${Math.round(fadeW)}:${dimAlpha}`;
+      const expectedGrad = el.dataset.v12MaskGrad || '';
+      const maskStomped = !expectedGrad || el.style.maskImage !== expectedGrad;
 
-      if (el.dataset.v12State !== 'wiping' || el.dataset.v12MaskKey !== geomKey) {
+      if (el.dataset.v12State !== 'wiping' || el.dataset.v12MaskKey !== geomKey || maskStomped) {
         const totalAspect = 2 + fadeW / Math.max(1, elW);
         const halfFadePct = ((fadeW / Math.max(1, elW)) / totalAspect) * 50;
         const leftPct = (50 - halfFadePct).toFixed(2);
         const rightPct = (50 + halfFadePct).toFixed(2);
-        const grad = `linear-gradient(to right, rgb(0 0 0 / var(--bright-mask-alpha, 1)) ${leftPct}%, rgb(0 0 0 / var(--dark-mask-alpha, ${dimAlpha})) ${rightPct}%)`;
+        const grad = `linear-gradient(to right, rgb(0 0 0 / 1) ${leftPct}%, rgb(0 0 0 / ${dimAlpha}) ${rightPct}%)`;
         const sizeStr = `${(totalAspect * 100).toFixed(2)}% 100%`;
         el.style.opacity = '1';
         el.style.maskImage = grad;
@@ -212,7 +282,9 @@ function driveLineWordsConcurrent(
         el.style.maskSize = sizeStr;
         el.style.webkitMaskSize = sizeStr;
         el.dataset.v12MaskKey = geomKey;
+        el.dataset.v12MaskGrad = el.style.maskImage;
         el.dataset.v12State = 'wiping';
+        el.dataset.v12Pos = '';
       }
 
       const pos0 = pad - elW - fadeW;
@@ -226,14 +298,14 @@ function driveLineWordsConcurrent(
       }
     }
 
-    // Soft non-clipped multi-layer text-shadow glow
+    // Soft non-clipped multi-layer text-shadow glow preserving full dark readability contour
     let g = 0;
     if (isOwnWindow && p > 0) {
       if (p < 1) {
         g = Math.sin(p * Math.PI * 0.5);
       } else {
         const afterMs = Math.max(0, currentMs - w.endTime);
-        g = Math.max(0.45, 1.0 - afterMs / 1200);
+        g = Math.max(0.42, 1.0 - afterMs / 1200);
       }
       g *= glowScale;
     }
@@ -246,12 +318,13 @@ function driveLineWordsConcurrent(
         el.style.textShadow = '';
       } else {
         const gf = qGlow / 20;
-        const a1 = (0.40 * gf).toFixed(3);
-        const a2 = (0.16 * gf).toFixed(3);
+        const a1 = (0.30 * gf).toFixed(3);
+        const a2 = (0.12 * gf).toFixed(3);
         el.style.textShadow =
           `0 0 8px rgba(255,255,255,${a1}), ` +
-          `0 0 22px rgba(255,255,255,${a2}), ` +
-          `0 2px var(--shadow-blur) rgba(0,0,0,var(--shadow-alpha))`;
+          `0 0 18px rgba(255,255,255,${a2}), ` +
+          `0 2px var(--shadow-blur) rgba(0,0,0,var(--shadow-alpha)), ` +
+          `0 0 var(--shadow-spread) rgba(0,0,0,calc(var(--shadow-alpha) * 0.78))`;
       }
     }
   }
@@ -299,6 +372,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     el.style.width = '100%';
     el.style.height = '100%';
     host.appendChild(el);
+    disableAmllEmphasize(player);
     playerRef.current = player;
 
     let rafId = 0;
@@ -473,12 +547,25 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     const initialTime = Math.max(0, Math.round(clk.displayPosMs + clk.offsetMs));
 
     try {
+      disableAmllEmphasize(player);
       player.setLyricLines(amllLines, initialTime);
       clk.lastPushedMs = initialTime;
       clk.pendingSeek = false;
       if (clk.isPlaying) player.resume();
       else player.pause();
       player.update(0);
+
+      const groups = (player as unknown as { currentLyricGroups?: InternalAmllGroup[] }).currentLyricGroups;
+      if (groups && groups.length > 0) {
+        for (let i = 0; i < groups.length; i++) {
+          const grp = groups[i];
+          if (!grp.element || !grp.element.isConnected) continue;
+          driveLineWordsConcurrent(grp.mainLine, initialTime, grp.isActive, !!grp.mainLine?.lyricLine?.isDuet);
+          if (grp.bgLine) {
+            driveLineWordsConcurrent(grp.bgLine, initialTime, grp.isActive, true);
+          }
+        }
+      }
     } catch (err) {
       console.error('[LyricsStage] setLyricLines failed:', err);
     }
