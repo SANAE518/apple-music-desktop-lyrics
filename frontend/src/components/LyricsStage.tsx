@@ -601,8 +601,8 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
             </>
           ) : (
             <>
-              <div className="empty-song">Apple Music 桌面歌词</div>
-              <div className="empty-status">请在 Windows 版 Apple Music 中开始播放音乐</div>
+              <div className="empty-song">未检测到 Apple Music 程序开启</div>
+              <div className="empty-status">点击顶部歌曲信息栏即可一键启动 Apple Music，播放后将自动恢复歌词显示</div>
             </>
           )}
         </div>

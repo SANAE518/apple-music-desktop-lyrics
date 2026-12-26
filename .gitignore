@@ -11,6 +11,7 @@ host/wwwroot/
 host/Assets/wwwroot.zip
 dist/
 publish/
+*.exe
 .vs/
 *.user
 *.suo

@@ -5,8 +5,6 @@ import {
   DEFAULT_CONFIG,
   getEffectiveArgb,
   type AppConfig,
-  type AutoCalibrationStatus,
-  type CacheStats,
   type LyricDocumentDto,
   type LyricSearchCandidate,
   type PlaybackSnapshot,
@@ -18,7 +16,6 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LyricsStage } from './components/LyricsStage';
 import { TopBar } from './components/TopBar';
 import { QuickControls } from './components/QuickControls';
-import { SettingsPanel } from './components/SettingsPanel';
 import { SearchModal } from './components/SearchModal';
 
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
@@ -28,12 +25,9 @@ export const App: React.FC = () => {
   const [playback, setPlayback] = useState<PlaybackSnapshot | null>(null);
   const [rawLyrics, setRawLyrics] = useState<LyricDocumentDto | null>(null);
   const [lyrics, setLyrics] = useState<LyricDocumentDto | null>(null);
-  const [cacheStats, setCacheStats] = useState<CacheStats>({ cacheBytes: 0, backupCount: 0 });
-  const [autoCalStatus, setAutoCalStatus] = useState<AutoCalibrationStatus | null>(null);
 
   const [hovered, setHovered] = useState(false);
   const [dragMode, setDragMode] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchCandidates, setSearchCandidates] = useState<LyricSearchCandidate[]>([]);
   const [searching, setSearching] = useState(false);
@@ -68,19 +62,10 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Exit drag mode on Escape or when window becomes click-through locked
+  // Exit drag mode when window becomes click-through locked (zero app hotkeys per v1.3)
   useEffect(() => {
     if (config.clickThrough && dragMode) setDragMode(false);
   }, [config.clickThrough, dragMode]);
-
-  useEffect(() => {
-    if (!dragMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setDragMode(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dragMode]);
 
   useEffect(() => {
     const unsub = subscribeHostMessages((msg) => {
@@ -89,8 +74,14 @@ export const App: React.FC = () => {
           setConfig(msg.payload);
           break;
         case 'playback':
-          // Section 2.2.1: Immediately invalidate & clear stale search results on track change!
-          if (msg.payload?.songKey && msg.payload.songKey !== lastSongKeyRef.current) {
+          // Section 2.2.1: Immediately invalidate & clear stale search results on track change or close!
+          if (!msg.payload?.hasSession) {
+            lastSongKeyRef.current = '';
+            activeSearchReqRef.current = '';
+            setSearchCandidates([]);
+            setSearching(false);
+            setRawLyrics(null);
+          } else if (msg.payload?.songKey && msg.payload.songKey !== lastSongKeyRef.current) {
             lastSongKeyRef.current = msg.payload.songKey;
             activeSearchReqRef.current = '';
             setSearchCandidates([]);
@@ -99,16 +90,10 @@ export const App: React.FC = () => {
           setPlayback(msg.payload);
           break;
         case 'lyrics':
-          setRawLyrics(msg.payload);
-          break;
-        case 'open-settings':
-          setDragMode(false);
-          setSearchOpen(false);
-          setSettingsOpen(true);
+          setRawLyrics(msg.payload || null);
           break;
         case 'open-search':
           setDragMode(false);
-          setSettingsOpen(false);
           setSearchOpen(true);
           break;
         case 'search-results':
@@ -116,12 +101,6 @@ export const App: React.FC = () => {
             setSearchCandidates(msg.payload.candidates || []);
             setSearching(false);
           }
-          break;
-        case 'cache-stats':
-          setCacheStats(msg.payload || { cacheBytes: 0, backupCount: 0 });
-          break;
-        case 'auto-calibration':
-          setAutoCalStatus(msg.payload || null);
           break;
         case 'toast':
           if (msg.payload?.message) {
@@ -181,6 +160,7 @@ export const App: React.FC = () => {
   // In Blur mode, DWM handles real-time transparent Gaussian blur so CSS uses ultra-light tint only (zero blackening!).
   const surfaceStyle = useMemo<React.CSSProperties>(() => {
     const { r, g, b, a } = argbHexToRgba(getEffectiveArgb(config));
+    const blurStrength = Math.max(0, Math.min(100, config.blurStrength ?? 50));
 
     let background = 'transparent';
     let border = 'none';
@@ -198,11 +178,21 @@ export const App: React.FC = () => {
         background = `rgb(${r}, ${g}, ${b})`;
         border = '1px solid rgba(255, 255, 255, 0.1)';
         break;
-      case 'blur':
-        // DWM composites the real-time translucent blur cleanly; keep CSS layer airy so wallpaper clearly shows through!
-        background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.18, a * 0.25)})`;
+      case 'blur': {
+        // DWM composites the real-time translucent blur; CSS layer scales smoothly with blurStrength
+        const baseAlpha = Math.min(0.18, a * 0.25);
+        if (blurStrength <= 4) {
+          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.05, a * 0.08)})`;
+        } else {
+          const factor =
+            blurStrength <= 50
+              ? 0.30 + (blurStrength / 50) * 0.70
+              : 1.0 + ((blurStrength - 50) / 50) * 0.75;
+          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.28, baseAlpha * factor)})`;
+        }
         border = '1px solid rgba(255, 255, 255, 0.08)';
         break;
+      }
       case 'acrylic':
         background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.32, a * 0.36)})`;
         border = '1px solid rgba(255, 255, 255, 0.14)';
@@ -216,11 +206,12 @@ export const App: React.FC = () => {
       border,
       borderRadius: '0px',
       ['--accent-color' as string]: accentColor,
+      ['--blur-strength' as string]: String(blurStrength),
     };
   }, [config]);
 
-  const showChrome = !config.clickThrough && (hovered || dragMode || settingsOpen || searchOpen);
-  const canResizeFloating = !config.clickThrough && config.layoutMode === 'floating' && !settingsOpen && !searchOpen;
+  const showChrome = !config.clickThrough && (hovered || dragMode || searchOpen);
+  const canResizeFloating = !config.clickThrough && config.layoutMode === 'floating' && !searchOpen;
 
   return (
     <div
@@ -255,14 +246,13 @@ export const App: React.FC = () => {
         playback={playback}
         lyrics={lyrics}
         onToggleDragMode={() => {
-          setSettingsOpen(false);
           setSearchOpen(false);
           setDragMode((v) => !v);
         }}
         onOpenSettings={() => {
           setDragMode(false);
           setSearchOpen(false);
-          setSettingsOpen(true);
+          postToHost('open-settings');
         }}
       />
 
@@ -294,22 +284,10 @@ export const App: React.FC = () => {
           config={config}
           playback={playback}
           onOpenSearch={() => {
-            setSettingsOpen(false);
             setSearchOpen(true);
           }}
         />
       )}
-
-      <ErrorBoundary name="SettingsPanel">
-        <SettingsPanel
-          open={settingsOpen}
-          config={config}
-          playback={playback}
-          cacheStats={cacheStats}
-          autoCalStatus={autoCalStatus}
-          onClose={() => setSettingsOpen(false)}
-        />
-      </ErrorBoundary>
 
       <ErrorBoundary name="SearchModal">
         <SearchModal

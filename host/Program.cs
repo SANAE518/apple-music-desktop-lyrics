@@ -19,7 +19,7 @@ internal static class Program
             e.SetObserved();
         };
 
-        AppLogger.Log("AppleMusicLyrics v1.2.0 starting...");
+        AppLogger.Log("AppleMusicLyrics v1.3.0 starting...");
 
         _singleInstanceMutex = new Mutex(true, "Local\\AppleMusicDesktopLyrics_SingleInstance_v1", out bool createdNew);
         if (!createdNew)
@@ -35,12 +35,14 @@ internal static class Program
             var handler = new SocketsHttpHandler
             {
                 AutomaticDecompression = System.Net.DecompressionMethods.All,
-                ConnectTimeout = TimeSpan.FromSeconds(5),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(3)
+                ConnectTimeout = TimeSpan.FromSeconds(10),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(3),
+                UseProxy = true,
+                Proxy = HttpClient.DefaultProxy
             };
             using var http = new HttpClient(handler)
             {
-                Timeout = TimeSpan.FromSeconds(8)
+                Timeout = TimeSpan.FromSeconds(30)
             };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
 

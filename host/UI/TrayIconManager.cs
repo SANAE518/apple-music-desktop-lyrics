@@ -12,6 +12,7 @@ public sealed class TrayIconManager : IDisposable
     private readonly ToolStripMenuItem _autoStartItem;
     private readonly Dictionary<string, ToolStripMenuItem> _layoutItems = new();
     private readonly Dictionary<string, ToolStripMenuItem> _backdropItems = new();
+    private readonly Dictionary<int, ToolStripMenuItem> _blurStrengthItems = new();
     private readonly Dictionary<string, ToolStripMenuItem> _animItems = new();
     private Icon? _loadedIcon;
     private bool _disposed;
@@ -21,6 +22,7 @@ public sealed class TrayIconManager : IDisposable
     public event Action? ToggleVisibilityRequested;
     public event Action<string>? LayoutModeRequested;
     public event Action<string>? BackdropStyleRequested;
+    public event Action<int>? BlurStrengthRequested;
     public event Action<string>? AnimationModeRequested;
     public event Action? OpenSettingsRequested;
     public event Action? OpenSearchRequested;
@@ -31,15 +33,15 @@ public sealed class TrayIconManager : IDisposable
     {
         var menu = new ContextMenuStrip();
 
-        _lockItem = new ToolStripMenuItem("锁定鼠标穿透 (Ctrl+Alt+L)", null, (_, _) => ToggleClickThroughRequested?.Invoke());
+        _lockItem = new ToolStripMenuItem("锁定鼠标穿透", null, (_, _) => ToggleClickThroughRequested?.Invoke());
         _topMostItem = new ToolStripMenuItem("窗口置顶", null, (_, _) => ToggleTopMostRequested?.Invoke());
-        var toggleVisItem = new ToolStripMenuItem("显示 / 隐藏窗口 (Ctrl+Alt+H)", null, (_, _) => ToggleVisibilityRequested?.Invoke());
+        var toggleVisItem = new ToolStripMenuItem("显示 / 隐藏歌词窗口", null, (_, _) => ToggleVisibilityRequested?.Invoke());
 
         var layoutMenu = new ToolStripMenuItem("停靠布局模式");
         foreach (var (key, label) in new[]
         {
-            ("dock-left", "左侧停靠 (Ctrl+Alt+←)"),
-            ("dock-right", "右侧停靠 (Ctrl+Alt+→)"),
+            ("dock-left", "左侧停靠"),
+            ("dock-right", "右侧停靠"),
             ("floating", "自由浮动")
         })
         {
@@ -48,7 +50,7 @@ public sealed class TrayIconManager : IDisposable
             layoutMenu.DropDownItems.Add(item);
         }
 
-        var backdropMenu = new ToolStripMenuItem("背景材质样式 (Ctrl+Alt+B)");
+        var backdropMenu = new ToolStripMenuItem("背景材质样式");
         foreach (var (key, label) in new[]
         {
             ("normal", "正常"),
@@ -63,6 +65,23 @@ public sealed class TrayIconManager : IDisposable
             backdropMenu.DropDownItems.Add(item);
         }
 
+        var blurStrengthMenu = new ToolStripMenuItem("模糊程度");
+        foreach (var (val, label) in new[]
+        {
+            (0, "清透（无模糊）"),
+            (25, "轻微模糊"),
+            (50, "标准毛玻璃"),
+            (75, "深厚磨砂"),
+            (100, "强雾化")
+        })
+        {
+            var item = new ToolStripMenuItem(label, null, (_, _) => BlurStrengthRequested?.Invoke(val));
+            _blurStrengthItems[val] = item;
+            blurStrengthMenu.DropDownItems.Add(item);
+        }
+        backdropMenu.DropDownItems.Add(new ToolStripSeparator());
+        backdropMenu.DropDownItems.Add(blurStrengthMenu);
+
         var animMenu = new ToolStripMenuItem("歌词动效模式");
         foreach (var (key, label) in new[]
         {
@@ -75,7 +94,7 @@ public sealed class TrayIconManager : IDisposable
             animMenu.DropDownItems.Add(item);
         }
 
-        var settingsItem = new ToolStripMenuItem("打开设置面板…", null, (_, _) => OpenSettingsRequested?.Invoke());
+        var settingsItem = new ToolStripMenuItem("打开设置窗口…", null, (_, _) => OpenSettingsRequested?.Invoke());
         var searchItem = new ToolStripMenuItem("手动搜索 / 重匹配歌词…", null, (_, _) => OpenSearchRequested?.Invoke());
         _autoStartItem = new ToolStripMenuItem("开机自动启动", null, (_, _) => ToggleAutoStartRequested?.Invoke());
         var exitItem = new ToolStripMenuItem("退出程序", null, (_, _) => ExitRequested?.Invoke());
@@ -133,8 +152,8 @@ public sealed class TrayIconManager : IDisposable
         {
             _lockItem.Checked = cfg.ClickThrough;
             _lockItem.Text = cfg.ClickThrough
-                ? "解锁鼠标穿透 (Ctrl+Alt+L)"
-                : "锁定鼠标穿透 (Ctrl+Alt+L)";
+                ? "解锁鼠标穿透"
+                : "锁定鼠标穿透";
             _topMostItem.Checked = cfg.AlwaysOnTop;
             _autoStartItem.Checked = cfg.AutoStart;
 
@@ -142,6 +161,9 @@ public sealed class TrayIconManager : IDisposable
                 item.Checked = key == cfg.LayoutMode;
             foreach (var (key, item) in _backdropItems)
                 item.Checked = key == cfg.BackdropStyle;
+            int strength = Math.Clamp(cfg.BlurStrength, 0, 100);
+            foreach (var (val, item) in _blurStrengthItems)
+                item.Checked = cfg.BackdropStyle == "blur" && strength == val;
             foreach (var (key, item) in _animItems)
                 item.Checked = key == cfg.AnimationMode;
         }

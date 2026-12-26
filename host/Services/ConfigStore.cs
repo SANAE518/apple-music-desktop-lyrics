@@ -133,6 +133,7 @@ public sealed class ConfigStore
         cfg.FloatingHeight = Math.Max(240, cfg.FloatingHeight);
         cfg.FontSize = Math.Clamp(cfg.FontSize, 16, 42);
         cfg.TextShadowIntensity = Math.Clamp(cfg.TextShadowIntensity, 0.0, 1.5);
+        cfg.BlurStrength = Math.Clamp(cfg.BlurStrength, 0, 100);
         cfg.GlobalOffsetMs = Math.Clamp(cfg.GlobalOffsetMs, -3000, 3000);
         if (cfg.AnimationMode != "fluid" && cfg.AnimationMode != "smooth")
             cfg.AnimationMode = "fluid";
@@ -143,6 +144,7 @@ public sealed class ConfigStore
         cfg.ScreenSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
         cfg.SongOffsetsMs ??= new(StringComparer.OrdinalIgnoreCase);
         cfg.ManualOverrides ??= new(StringComparer.OrdinalIgnoreCase);
+        cfg.DelayLearningModel ??= new(StringComparer.OrdinalIgnoreCase);
         cfg.EnsureColorSlotsNormalized();
 
         if (migrated && persistIfMigrated)
@@ -221,7 +223,7 @@ public sealed class ConfigStore
         catch { return 0; }
     }
 
-    public void ResetToDefaults(bool preserveHasTokenFlag, string systemAccentHex)
+    public void ResetToDefaults(bool preserveHasTokenFlag, string systemAccentHex, string appleStorefront = "")
     {
         lock (_lock)
         {
@@ -230,6 +232,7 @@ public sealed class ConfigStore
             var fresh = new AppConfig
             {
                 HasAppleMusicToken = preserveHasTokenFlag,
+                AppleStorefront = appleStorefront,
                 SystemAccentHex = systemAccentHex
             };
             fresh.EnsureColorSlotsNormalized();

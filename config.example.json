@@ -18,6 +18,7 @@
   "opaqueColor": "#FF18181C",
   "blurColor": "#2418181E",
   "acrylicColor": "#781A1A22",
+  "blurStrength": 50,
   "useSystemAccent": false,
   "systemAccentHex": "#0078D4",
   "customColorSlots": ["", "", "", "", ""],

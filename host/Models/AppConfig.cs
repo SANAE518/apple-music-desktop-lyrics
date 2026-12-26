@@ -36,6 +36,9 @@ public sealed class AppConfig
     public string BlurColor { get; set; } = "#2418181E";
     public string AcrylicColor { get; set; } = "#781A1A22";
 
+    // Blur strength percentage (0 = clear no blur, 50 = standard blur, 100 = heavy frosted blur)
+    public int BlurStrength { get; set; } = 50;
+
     // v1.2: System accent sync & 5-slot FIFO custom color palette
     public bool UseSystemAccent { get; set; } = false;
     public string SystemAccentHex { get; set; } = "#FA243C";
@@ -75,8 +78,12 @@ public sealed class AppConfig
     // Remembered manual lyric overrides keyed by normalized "title|artist"
     public Dictionary<string, ManualOverrideRef> ManualOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    // v1.3 Cross-track adaptive delay learning model keyed by "{lyricsSource}|{audioDeviceName}"
+    public Dictionary<string, DelayLearningBucket> DelayLearningModel { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     // Runtime-only indicator (never stores actual secret token inside config.json)
     public bool HasAppleMusicToken { get; set; } = false;
+    public string AppleStorefront { get; set; } = string.Empty;
 
     public string GetActiveArgb() => BackdropStyle switch
     {
@@ -155,4 +162,18 @@ public sealed class ManualOverrideRef
     public string? Title { get; set; }
     public string? Artist { get; set; }
     public bool TranslationOnly { get; set; }
+}
+
+/// <summary>
+/// Per-(lyricsSource | audioOutputDevice) EMA learning state for cross-track delay calibration.
+/// Persisted in config.json (auto-backed up & cleared on Reset All Settings).
+/// </summary>
+public sealed class DelayLearningBucket
+{
+    public double BiasMs { get; set; } = 0.0;
+    public int SampleCount { get; set; } = 0;
+    public int ConfirmedAccurateCount { get; set; } = 0;
+    public int CorrectionCount { get; set; } = 0;
+    public double ConfidenceFloor { get; set; } = 1.75;
+    public long LastUpdatedUnixMs { get; set; } = 0;
 }

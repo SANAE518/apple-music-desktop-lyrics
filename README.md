@@ -1,37 +1,25 @@
-# Apple Music Desktop Lyrics (Windows 11 · v1.2.0)
+# Apple Music Desktop Lyrics (Windows 11 · v1.3.0)
 
-轻量级、低占用的 Windows 11 **Apple Music 桌面歌词提取与展示器**。自动识别 Windows 版 Apple Music 当前播放曲目与时间轴，在桌面左右停靠区或自由浮动窗口内呈现原生级逐字歌词、日语罗马音与中文翻译。
+轻量级、低占用的 Windows 11 **Apple Music 桌面歌词提取与展示器**。双击独立无黑框 `.exe` 即可启动，展示 3 秒微软风格居中启动画面并完成并行预加载；严格仅监听 Windows 版 Apple Music 会话（绝不误抓其他软件），支持独立桌面设置窗口、内置一键登录直连官方歌词与延迟反馈自适应学习。
 
-## 核心特性 (v1.2.0)
+## 核心特性 (v1.3.0)
 
-- **严格直角透明窗口、缓出停靠与防误触拖拽**：
-  - Win11 底层强制 `DWMWCP_DONOTROUND` + CSS `border-radius: 0`，全局无圆角、无残留边框或黑底阴影。
-  - 支持 **左侧停靠 / 右侧停靠（18%–35%，默认 24%，自动避让任务栏）/ 自由浮动（四边与四角自由缩放，最小 260×240px）**；左右切换采用 `540ms` `cubic-bezier(0.16, 1, 0.3, 1)` 柔和缓出落位动画，自动按左/右半屏镜像主副歌词对齐方向。
-  - 顶部歌曲信息区点击即可直接唤起或前置 Apple Music（防止误拖拽）；仅点击工具栏拖拽图标进入全窗变暗拖拽模式，再次点击退出并保存位置。
-  - 支持 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 鼠标穿透锁定、系统托盘控制与开机自启。
-- **五种背景材质与自定义色调系统**：
-  - 支持 **正常 / 透明 / 不透明 / 模糊 / 亚克力** 五态实时热切换，修复 Windows 11 22H2+ 下「模糊」黑屏问题，稳定透出并柔化底层壁纸。
-  - 内置 **跟随 Windows 系统主题色**、**交互式圆形色轮 + HEX 输入 + 亮度/透明度滑块** 与 **5 个 FIFO 自动覆盖自选色槽**。
-- **主副歌词并发逐字渲染 & 无裁切柔和发光**：
-  - 修复主副歌词（`x-bg` 背景人声 / 对唱行）重叠时主歌词单字半亮卡死问题，所有在时间区间内的主副歌词行均独立并发推进逐字进度（`0% -> 100%`），副歌词高亮亮度调优至 `0.84` 清晰易读。
-  - 解除容器 paint 裁切并以多层柔和 `text-shadow` 替代矩形 `drop-shadow` 滤镜，彻底消除歌词发光硬框。
-  - 支持 **Apple 流体动效** 与 **正常平稳切换（零模糊低负载无跳动）** 双模式一键切换。
-- **精准时间轴校准 & 切歌自动多源检索**：
-  - 重校准 Windows Apple Music SMTC 区间交集时钟，默认 `0ms` 即精准对齐人声；支持 `-3000ms` 至 `+3000ms`（`±50ms` 步进）全局与单曲独立偏移记忆。
-  - 支持可选配置 `media-user-token`（内置一键登录自动提取）直连 Apple Music 官方 `syllable-lyrics` 接口；未配置时切歌瞬间自动并发检索 **AMLL TTML DB / 网易云音乐 / QQ 音乐 / LRCLIB**，彻底摆脱手动在客户端点开歌词面板的限制。
-  - 本地 `FileSystemWatcher` 静默热升级 + 离线 **Kuroshiro + Kuromoji** 日语罗马音兜底；手动搜索弹窗切歌自动清空旧结果并严格按关键词过滤本地缓存。
+- **无黑框独立 `.exe` 与 3 秒居中启动画面**：
+  - 彻底移除 `.bat` 批处理启动方式，双击正式版 `.exe` 无 CMD 黑框闪烁。
+  - 启动时弹出居中 3 秒深色卡片启动画面（展示高清「L词」图标与启动进度），后台并行完成配置读取、SMTC 初始化与当前曲目歌词预加载，3 秒后淡出并无缝切入主歌词窗口。
+- **独立桌面设置窗口 & 零快捷键纯净控制**：
+  - 设置界面彻底脱离主歌词窗口，改为独立系统窗口（`~720×620`，防重复多开，与主歌词窗口实时双向同步）。
+  - 彻底移除所有全局快捷键与应用内快捷键，全部交互统一通过顶部悬浮工具栏与系统托盘菜单完成，绝不与其他桌面软件热键冲突。
+- **严格 Apple Music 会话过滤 & 高命中率官方歌词直连**：
+  - SMTC 严格按 `SourceAppUserModelId` 仅监听 Windows 版 Apple Music，未开启时清晰提示「未检测到 Apple Music 程序开启」（点击顶部栏可一键启动 Apple Music）。
+  - 独立设置窗口内置 WebView 一键登录 Apple Music，自动提取 `media-user-token` 与真实商店区（`storefront`）；支持多轮歌名/歌手清洗匹配 `song_id`、跨区回退（账号区 → `jp` → `us` → `cn` → `hk`）与 `syllable-lyrics` 自动降级 `lyrics`，辅以 AMLL TTML DB / 网易云 / QQ 音乐 / LRCLIB 与本地缓存兜底。
+- **延迟校准反馈与跨曲目自适应学习**：
+  - 内置纯本地 WASAPI 音频环回人声包络相关性校准（不上传任何音频），校准完成后提供「偏快了（歌词提前）/ 很准确 / 偏慢了（歌词滞后）」快捷反馈，支持 `±150ms` 即时步进纠偏并按「歌词来源平台 + 音频输出设备」分维度写入本地 EMA 学习模型，越用越准。
+- **严格直角透明窗口、五种背景材质与双模式动效**：
+  - 主歌词窗口强制 `DWMWCP_DONOTROUND` + `border-radius: 0`，支持 **正常 / 透明 / 不透明 / 模糊 / 亚克力** 五态材质、模糊模式可调 **模糊程度（0%–100%，清透 → 标准毛玻璃 → 强雾化）**、Windows 系统主题色联动、圆形色轮 + HEX 输入 + 5 格 FIFO 自选色槽。
+  - 主副歌词并发逐字推进、彻底消除长音单字强调错位/白雾与发光矩形硬框，支持 **Apple 流体动效** 与 **平稳无跳动（低负载）** 双模式。
 - **配置滚动备份、缓存清理与防崩溃加固**：
-  - 配置文件采用原子写入并在 `%APPDATA%\AppleMusicLyrics\backups\` 自动保留最近 5 份滚动备份，主配置损坏启动时无感恢复；支持一键导出/导入配置、清除缓存（显示占用大小且保留核心配置）及重置所有设置（前置自动备份）。
-  - 全链路异常捕获与 `%APPDATA%\AppleMusicLyrics\logs\` 崩溃日志，配合前端 React ErrorBoundary 保障长时稳定运行。
-
-## 全局快捷键
-
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Ctrl + Alt + L` | 锁定 / 解锁鼠标穿透 |
-| `Ctrl + Alt + ←` / `→` | 切换左侧 / 右侧停靠（带缓出平移动画） |
-| `Ctrl + Alt + B` | 循环切换 5 种背景材质 |
-| `Ctrl + Alt + H` | 显示 / 隐藏歌词窗口 |
+  - 配置文件原子写入并在 `%APPDATA%\AppleMusicLyrics\backups\` 自动保留最近 5 份滚动备份（含延迟学习模型），损坏时启动无感恢复；支持导出/导入配置、清除缓存及一键重置所有设置。
 
 ## 运行环境要求
 
@@ -56,11 +44,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-and-run.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
-> 公开分发推荐使用 [SignPath Foundation](https://signpath.org/) 或 Microsoft Azure Trusted Signing 传入 `-PfxPath` 进行公信代码签名；默认执行 `package-release.ps1` 会自动生成本机信任的 SHA-256 代码签名证书并完成签名。配置字段参考见 [config.example.json](config.example.json)。
+> 公开分发推荐使用 [SignPath Foundation](https://signpath.org/) 或 Microsoft Azure Trusted Signing 传入 `-PfxPath` 进行公信代码签名；默认执行 `package-release.ps1` 会自动生成本机 SHA-256 代码签名证书并完成签名。配置字段参考见 [config.example.json](config.example.json)。
 
 ## 开源协议与致谢
 
-本项目采用 [MIT License](LICENSE) 开源发布。开发过程中参考与使用了以下优秀开源项目（仅合规引用 MIT / Apache-2.0 / CC0 依赖）：
+本项目采用 [MIT License](LICENSE) 开源发布（仅合规引用 MIT / Apache-2.0 / CC0 依赖）：
 
 - [amll-dev/applemusic-like-lyrics](https://github.com/amll-dev/applemusic-like-lyrics) — Apple Music 风格逐字歌词渲染与弹簧排版核心
 - [amll-dev/amll-ttml-db](https://github.com/amll-dev/amll-ttml-db) — 社区维护的高质量 TTML 逐字歌词、译文与罗马音库 (CC0 1.0)

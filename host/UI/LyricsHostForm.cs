@@ -13,24 +13,19 @@ namespace AppleMusicLyrics.UI;
 
 public sealed class LyricsHostForm : Form
 {
-    private const int HotkeyToggleLock = 9001;
-    private const int HotkeyDockLeft = 9002;
-    private const int HotkeyDockRight = 9003;
-    private const int HotkeyCycleBackdrop = 9004;
-    private const int HotkeyToggleVisible = 9005;
-
     private const int ResizeBorderPx = 8;
 
-    // v1.2 (Section 2.1): Smooth slowed-down landing ease-out (540ms, cubic-bezier(0.16, 1, 0.3, 1))
+    // v1.2/v1.3 (Section 2.1): Smooth slowed-down landing ease-out (540ms, cubic-bezier(0.16, 1, 0.3, 1))
     private const double SlideDurationMs = 540.0;
+
+    // v1.3 (Section 2.1.1): 3-second centered splash screen duration
+    private const int SplashDurationMs = 3000;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true
     };
-
-    private static readonly string[] BackdropCycleOrder = ["normal", "clear", "opaque", "blur", "acrylic"];
 
     private readonly ConfigStore _configStore;
     private readonly SmtcMediaService _smtc;
@@ -48,6 +43,14 @@ public sealed class LyricsHostForm : Form
     private int _slideMonCenterX;
     private string _slideTargetSide = "right";
     private bool _slideMidpointFlipped;
+
+    private CoreWebView2Environment? _sharedWebEnv;
+    private string? _resolvedWwwRoot;
+    private string? _devUrl;
+    private SettingsWindowForm? _settingsWindow;
+    private AppleMusicLoginForm? _appleLoginWindow;
+    private SplashScreenForm? _splashForm;
+    private bool _splashFinished;
 
     private bool _webReady;
     private bool _applyingLayout;
@@ -77,7 +80,9 @@ public sealed class LyricsHostForm : Form
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         BackColor = Color.Black;
-        // v1.2 (Section 2.1): Minimum floating size 260x240px
+        // Start hidden (Opacity=0) during 3-second Splash Screen so main lyrics window never flashes early
+        Opacity = 0.0;
+        // v1.2/v1.3 (Section 2.1): Minimum floating size 260x240px
         MinimumSize = new Size(260, 240);
         Text = "Apple Music 桌面歌词";
 
@@ -88,6 +93,7 @@ public sealed class LyricsHostForm : Form
         _configStore.Current.AutoStart = AutoStartHelper.IsEnabled();
         _configStore.Current.SystemAccentHex = Win32Interop.GetWindowsAccentColorHex();
         _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+        _configStore.Current.AppleStorefront = _appleApi.Storefront;
 
         _webView = new WebView2
         {
@@ -112,7 +118,7 @@ public sealed class LyricsHostForm : Form
         _smtc.SnapshotUpdated += OnSmtcSnapshotUpdated;
         _smtc.TrackChanged += OnSmtcTrackChanged;
 
-        _autoCalibrator.StatusChanged += status => PostToFrontend("auto-calibration", status);
+        _autoCalibrator.StatusChanged += status => PostToAllFrontends("auto-calibration", status);
         _autoCalibrator.TrackOffsetCalibrated += OnTrackOffsetAutoCalibrated;
 
         Load += OnFormLoad;
@@ -156,27 +162,83 @@ public sealed class LyricsHostForm : Form
 
     private async void OnFormLoad(object? sender, EventArgs e)
     {
+        var splashWatch = Stopwatch.StartNew();
         try
         {
+            // v1.3 (Section 2.1.1): Show centered 3-second Splash Screen while initializing in parallel
+            _splashForm = new SplashScreenForm();
+            _splashForm.Show();
+
             ApplyLayoutGeometry();
-            ApplyWindowModes();
-            RegisterGlobalHotkeys();
+            // Keep main window non-interactive & completely invisible until splash completes
+            Win32Interop.SetClickThrough(Handle, true);
             _tray.SyncState(_configStore.Current);
 
             _cacheService.StartWatchingCache(OnAppleCacheFileChanged);
 
+            _splashForm.SetStatus("正在初始化桌面歌词引擎…");
             var smtcTask = _smtc.StartAsync();
             await InitWebViewAsync();
+
+            _splashForm?.SetStatus("正在连接 Apple Music 媒体会话…");
             await smtcTask;
+
+            // Pre-fetch current track lyrics during the 3-second splash window
+            var initialSnap = _smtc.LastSnapshot;
+            if (initialSnap.HasSession && !string.IsNullOrWhiteSpace(initialSnap.Title))
+            {
+                _splashForm?.SetStatus($"正在预加载歌词：{initialSnap.Title}");
+                TriggerLyricsResolution(initialSnap, forceRefresh: false);
+            }
+            else
+            {
+                _splashForm?.SetStatus("启动就绪");
+            }
+
+            int remainingMs = SplashDurationMs - (int)splashWatch.ElapsedMilliseconds;
+            if (remainingMs > 0)
+            {
+                await Task.Delay(remainingMs);
+            }
+
+            if (IsDisposed || _cleanedUp) return;
+
+            _splashFinished = true;
+            ApplyWindowModes();
+            if (_splashForm is not null && !_splashForm.IsDisposed)
+            {
+                var fadingSplash = _splashForm;
+                _splashForm = null;
+                await fadingSplash.FadeOutAndCloseAsync();
+                fadingSplash.Dispose();
+            }
+
+            if (!IsDisposed && !_cleanedUp)
+            {
+                Opacity = 1.0;
+                ApplyBackdropAndCorners();
+                Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
+                Win32Interop.SetClickThrough(Handle, _configStore.Current.ClickThrough);
+            }
         }
         catch (Exception ex)
         {
             AppLogger.LogCrash("LyricsHostForm.OnFormLoad", ex);
+            _splashFinished = true;
+            try
+            {
+                _splashForm?.Close();
+                _splashForm?.Dispose();
+                _splashForm = null;
+            }
+            catch { }
+            if (!IsDisposed) Opacity = 1.0;
         }
     }
 
     private void OnFormShown(object? sender, EventArgs e)
     {
+        if (!_splashFinished) return;
         try
         {
             ApplyBackdropAndCorners();
@@ -198,8 +260,8 @@ public sealed class LyricsHostForm : Form
         );
         Directory.CreateDirectory(userDataFolder);
 
-        var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
-        await _webView.EnsureCoreWebView2Async(env);
+        _sharedWebEnv = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+        await _webView.EnsureCoreWebView2Async(_sharedWebEnv);
         _webView.DefaultBackgroundColor = Color.Transparent;
 
         var core = _webView.CoreWebView2;
@@ -210,18 +272,18 @@ public sealed class LyricsHostForm : Form
 
         core.WebMessageReceived += OnWebMessageReceived;
 
-        var wwwroot = ResolveOrExtractWwwRoot();
-        var devUrl = Environment.GetEnvironmentVariable("AMLYRICS_DEV_URL");
+        _resolvedWwwRoot = ResolveOrExtractWwwRoot();
+        _devUrl = Environment.GetEnvironmentVariable("AMLYRICS_DEV_URL");
 
-        if (!string.IsNullOrWhiteSpace(devUrl))
+        if (!string.IsNullOrWhiteSpace(_devUrl))
         {
-            core.Navigate(devUrl);
+            core.Navigate(_devUrl);
         }
-        else if (!string.IsNullOrWhiteSpace(wwwroot) && File.Exists(Path.Combine(wwwroot, "index.html")))
+        else if (!string.IsNullOrWhiteSpace(_resolvedWwwRoot) && File.Exists(Path.Combine(_resolvedWwwRoot, "index.html")))
         {
             core.SetVirtualHostNameToFolderMapping(
                 "app.amlyrics.local",
-                wwwroot,
+                _resolvedWwwRoot,
                 CoreWebView2HostResourceAccessKind.Allow
             );
             core.Navigate("https://app.amlyrics.local/index.html");
@@ -283,7 +345,7 @@ public sealed class LyricsHostForm : Form
         }
     }
 
-    // ==================== JS <-> C# BRIDGE ====================
+    // ==================== JS <-> C# BRIDGE (MULTI-WINDOW REAL-TIME SYNC) ====================
 
     private void PostToFrontend(string type, object? payload)
     {
@@ -313,11 +375,158 @@ public sealed class LyricsHostForm : Form
         catch { }
     }
 
+    private void PostToAllFrontends(string type, object? payload)
+    {
+        if (IsDisposed || _cleanedUp) return;
+        string json;
+        try
+        {
+            json = JsonSerializer.Serialize(new { type, payload }, JsonOpts);
+        }
+        catch { return; }
+
+        void Send()
+        {
+            try
+            {
+                if (_webReady && !IsDisposed && !_cleanedUp && _webView.CoreWebView2 is not null)
+                    _webView.CoreWebView2.PostWebMessageAsJson(json);
+            }
+            catch { }
+            try
+            {
+                if (_settingsWindow is not null && !_settingsWindow.IsDisposed)
+                    _settingsWindow.PostJson(json);
+            }
+            catch { }
+        }
+
+        try
+        {
+            if (InvokeRequired) BeginInvoke(Send);
+            else Send();
+        }
+        catch { }
+    }
+
+    private void OpenOrFocusSettingsWindow()
+    {
+        if (IsDisposed || _cleanedUp) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(OpenOrFocusSettingsWindow);
+            return;
+        }
+
+        if (_settingsWindow is not null && !_settingsWindow.IsDisposed)
+        {
+            _settingsWindow.BringToForeground();
+            PushFullStateToSettingsWindow();
+            return;
+        }
+
+        _settingsWindow = new SettingsWindowForm(_sharedWebEnv, _resolvedWwwRoot, _devUrl);
+        _settingsWindow.RawWebMessageReceived += json =>
+        {
+            if (!IsDisposed && !_cleanedUp)
+                BeginInvoke(async () => await HandleWebMessageJsonAsync(json));
+        };
+        _settingsWindow.SettingsWebReady += PushFullStateToSettingsWindow;
+        _settingsWindow.FormClosed += (_, _) => _settingsWindow = null;
+        _settingsWindow.Show();
+        _settingsWindow.BringToForeground();
+    }
+
+    private void PushFullStateToSettingsWindow()
+    {
+        if (_settingsWindow is null || _settingsWindow.IsDisposed) return;
+        _configStore.Current.SystemAccentHex = Win32Interop.GetWindowsAccentColorHex();
+        _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+        _configStore.Current.AppleStorefront = _appleApi.Storefront;
+        try
+        {
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "config", payload = _configStore.Current }, JsonOpts));
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "playback", payload = _smtc.LastSnapshot }, JsonOpts));
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new
+            {
+                type = "cache-stats",
+                payload = new { cacheBytes = _pipeline.GetTotalCacheBytes(), backupCount = _configStore.GetBackupCount() }
+            }, JsonOpts));
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "auto-calibration", payload = _autoCalibrator.LastStatus }, JsonOpts));
+        }
+        catch { }
+    }
+
+    private void OpenOrFocusAppleLoginWindow()
+    {
+        if (IsDisposed || _cleanedUp) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(OpenOrFocusAppleLoginWindow);
+            return;
+        }
+
+        if (_appleLoginWindow is not null && !_appleLoginWindow.IsDisposed)
+        {
+            _appleLoginWindow.BringToForeground();
+            return;
+        }
+
+        // When currently logged out, force-clear any stale WebView2 Apple auth session so
+        // reopening the login window never silently auto-logs back into the previous account.
+        bool clearExistingSession = !_appleApi.HasUserToken;
+        _appleLoginWindow = new AppleMusicLoginForm(clearExistingSession);
+        _appleLoginWindow.TokenCaptured += (token, urlStorefront, capturedDevToken) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    _appleApi.SetMediaUserToken(token, urlStorefront, capturedDevToken);
+                    var (valid, sf, msg) = await _appleApi.VerifyTokenAndDetectStorefrontAsync(CancellationToken.None);
+                    BeginInvoke(() =>
+                    {
+                        _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+                        _configStore.Current.AppleStorefront = !string.IsNullOrWhiteSpace(sf) ? sf : _appleApi.Storefront;
+                        _configStore.Save(createRollingBackup: false);
+                        PushConfigToFrontend();
+                        string sfBadge = !string.IsNullOrWhiteSpace(_configStore.Current.AppleStorefront)
+                            ? _configStore.Current.AppleStorefront.ToUpperInvariant()
+                            : "自动";
+                        PostToAllFrontends("toast", new
+                        {
+                            message = valid
+                                ? $"Apple Music 登录成功（商店区：{sfBadge}），正在拉取官方歌词"
+                                : $"凭证已保存（{msg}）"
+                        });
+                        if (_smtc.LastSnapshot.HasSession && !string.IsNullOrWhiteSpace(_smtc.LastSnapshot.Title))
+                        {
+                            _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
+                            TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
+                        }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Log($"Apple login verification error: {ex.Message}");
+                }
+            });
+        };
+        _appleLoginWindow.FormClosed += (_, _) => _appleLoginWindow = null;
+        _appleLoginWindow.Show();
+        _appleLoginWindow.BringToForeground();
+    }
+
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        await HandleWebMessageJsonAsync(e.WebMessageAsJson);
+    }
+
+    private async Task HandleWebMessageJsonAsync(string rawJson)
     {
         try
         {
-            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            using var doc = JsonDocument.Parse(rawJson);
             var root = doc.RootElement;
             string type = root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() ?? "" : "";
             root.TryGetProperty("payload", out var payload);
@@ -328,15 +537,20 @@ public sealed class LyricsHostForm : Form
                     _webReady = true;
                     _configStore.Current.SystemAccentHex = Win32Interop.GetWindowsAccentColorHex();
                     _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+                    _configStore.Current.AppleStorefront = _appleApi.Storefront;
                     PushConfigToFrontend();
                     PushCacheStatsToFrontend();
-                    PostToFrontend("auto-calibration", _autoCalibrator.LastStatus);
+                    PostToAllFrontends("auto-calibration", _autoCalibrator.LastStatus);
                     var snap = await _smtc.ForceRefreshAsync();
-                    PostToFrontend("playback", snap);
-                    if (_currentLyrics is not null)
+                    PostToAllFrontends("playback", snap);
+                    if (_currentLyrics is not null && snap.HasSession)
                         PostToFrontend("lyrics", _currentLyrics);
                     else if (snap.HasSession && !string.IsNullOrWhiteSpace(snap.Title))
                         TriggerLyricsResolution(snap, forceRefresh: false);
+                    break;
+
+                case "open-settings":
+                    OpenOrFocusSettingsWindow();
                     break;
 
                 case "open-apple-music":
@@ -478,7 +692,7 @@ public sealed class LyricsHostForm : Form
                         _pipeline.ClearAllCaches(resetTrackRecords);
                         PushConfigToFrontend();
                         PushCacheStatsToFrontend();
-                        PostToFrontend("toast", new { message = "缓存已清除，正在重新获取当前歌词" });
+                        PostToAllFrontends("toast", new { message = "缓存已清除，正在重新获取当前歌词" });
                         if (_smtc.LastSnapshot.HasSession && !string.IsNullOrWhiteSpace(_smtc.LastSnapshot.Title))
                         {
                             TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
@@ -489,14 +703,14 @@ public sealed class LyricsHostForm : Form
                 case "reset-all-settings":
                     {
                         string sysAccent = Win32Interop.GetWindowsAccentColorHex();
-                        _configStore.ResetToDefaults(_appleApi.HasUserToken, sysAccent);
+                        _configStore.ResetToDefaults(_appleApi.HasUserToken, sysAccent, _appleApi.Storefront);
                         AutoStartHelper.SetEnabled(false);
                         ApplyLayoutGeometry(animate: true);
                         ApplyWindowModes();
                         _tray.SyncState(_configStore.Current);
                         PushConfigToFrontend();
                         PushCacheStatsToFrontend();
-                        PostToFrontend("toast", new { message = "已备份旧配置并恢复全部默认设置" });
+                        PostToAllFrontends("toast", new { message = "已备份旧配置并恢复全部默认设置（含延迟学习记录）" });
                     }
                     break;
 
@@ -508,14 +722,35 @@ public sealed class LyricsHostForm : Form
                     BeginInvoke(HandleImportConfig);
                     break;
 
+                case "open-apple-login":
+                    OpenOrFocusAppleLoginWindow();
+                    break;
+
+                case "verify-apple-token":
+                    {
+                        var (valid, sf, msg) = await _appleApi.VerifyTokenAndDetectStorefrontAsync(CancellationToken.None);
+                        _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+                        _configStore.Current.AppleStorefront = !string.IsNullOrWhiteSpace(sf) ? sf : _appleApi.Storefront;
+                        PushConfigToFrontend();
+                        PostToAllFrontends("toast", new { message = msg });
+                    }
+                    break;
+
                 case "set-apple-token":
                     if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("token", out var tokEl))
                     {
                         string? tok = tokEl.GetString();
                         _appleApi.SetMediaUserToken(tok);
+                        var (valid, sf, msg) = await _appleApi.VerifyTokenAndDetectStorefrontAsync(CancellationToken.None);
                         _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
+                        _configStore.Current.AppleStorefront = !string.IsNullOrWhiteSpace(sf) ? sf : _appleApi.Storefront;
                         PushConfigToFrontend();
-                        PostToFrontend("toast", new { message = _appleApi.HasUserToken ? "Apple Music 官方凭证已保存，正在重新拉取歌词" : "已清除 Apple Music 凭证" });
+                        PostToAllFrontends("toast", new
+                        {
+                            message = _appleApi.HasUserToken
+                                ? (valid ? $"Apple Music 凭证已保存并验证通过（{msg}）" : $"凭证已保存（{msg}）")
+                                : "已清除 Apple Music 凭证"
+                        });
                         if (_appleApi.HasUserToken && _smtc.LastSnapshot.HasSession)
                         {
                             _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
@@ -525,20 +760,60 @@ public sealed class LyricsHostForm : Form
                     break;
 
                 case "clear-apple-token":
-                    _appleApi.ClearMediaUserToken();
-                    _configStore.Current.HasAppleMusicToken = false;
-                    PushConfigToFrontend();
-                    PostToFrontend("toast", new { message = "已断开 Apple Music 凭证" });
+                    {
+                        _appleApi.ClearMediaUserToken();
+                        _configStore.Current.HasAppleMusicToken = false;
+                        _configStore.Current.AppleStorefront = string.Empty;
+                        _configStore.Save(createRollingBackup: false);
+                        PushConfigToFrontend();
+
+                        // Sign out and close any open login window first, then wipe WebView2AppleAuth
+                        if (_appleLoginWindow is not null && !_appleLoginWindow.IsDisposed)
+                        {
+                            await _appleLoginWindow.SignOutAndCloseAsync();
+                        }
+                        await AppleMusicLoginForm.ClearStoredAuthSessionAsync();
+
+                        PostToAllFrontends("toast", new { message = "已退出 Apple Music 登录并清除内置账号会话" });
+                    }
                     break;
 
                 case "run-auto-calibration":
                     if (_smtc.LastSnapshot.HasSession && _currentLyrics is { Lines.Count: >= 4 })
                     {
-                        _autoCalibrator.StartForTrack(_smtc.LastSnapshot.SongKey, _currentLyrics, manualTrigger: true, existingManualSongOffsetMs: 0);
+                        _autoCalibrator.StartForTrack(
+                            _smtc.LastSnapshot.SongKey,
+                            _currentLyrics,
+                            manualTrigger: true,
+                            existingManualSongOffsetMs: 0,
+                            config: _configStore.Current);
                     }
                     else
                     {
-                        PostToFrontend("toast", new { message = "请先播放带歌词的歌曲后再进行本地自动校准" });
+                        PostToAllFrontends("toast", new { message = "请先播放带歌词的歌曲后再进行本地自动校准" });
+                    }
+                    break;
+
+                case "delay-feedback":
+                    if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("action", out var actEl) && actEl.GetString() is string act)
+                    {
+                        string sk = _smtc.LastSnapshot.SongKey;
+                        if (string.IsNullOrWhiteSpace(sk))
+                        {
+                            PostToAllFrontends("toast", new { message = "当前没有正在播放的歌曲" });
+                        }
+                        else
+                        {
+                            _autoCalibrator.ApplyUserFeedback(
+                                _configStore.Current,
+                                sk,
+                                _currentLyrics?.PrimarySource,
+                                act,
+                                out string fbToast);
+                            _configStore.Save();
+                            PushConfigToFrontend();
+                            PostToAllFrontends("toast", new { message = fbToast });
+                        }
                     }
                     break;
 
@@ -606,10 +881,10 @@ public sealed class LyricsHostForm : Form
                 Filter = "JSON 配置文件 (*.json)|*.json",
                 FileName = $"AppleMusicLyrics-config-{DateTime.Now:yyyyMMdd}.json"
             };
-            if (dlg.ShowDialog(this) == DialogResult.OK)
+            if (dlg.ShowDialog(_settingsWindow is { IsDisposed: false } ? _settingsWindow : this) == DialogResult.OK)
             {
                 bool ok = _configStore.ExportToFile(dlg.FileName);
-                PostToFrontend("toast", new { message = ok ? "配置已成功导出" : "导出配置失败" });
+                PostToAllFrontends("toast", new { message = ok ? "配置已成功导出" : "导出配置失败" });
             }
         }
         catch (Exception ex)
@@ -627,7 +902,7 @@ public sealed class LyricsHostForm : Form
                 Title = "导入桌面歌词配置备份",
                 Filter = "JSON 配置文件 (*.json)|*.json"
             };
-            if (dlg.ShowDialog(this) == DialogResult.OK)
+            if (dlg.ShowDialog(_settingsWindow is { IsDisposed: false } ? _settingsWindow : this) == DialogResult.OK)
             {
                 string sysAccent = Win32Interop.GetWindowsAccentColorHex();
                 bool ok = _configStore.ImportFromFile(dlg.FileName, _appleApi.HasUserToken, sysAccent);
@@ -639,11 +914,11 @@ public sealed class LyricsHostForm : Form
                     _tray.SyncState(_configStore.Current);
                     PushConfigToFrontend();
                     PushCacheStatsToFrontend();
-                    PostToFrontend("toast", new { message = "配置已导入并立即生效" });
+                    PostToAllFrontends("toast", new { message = "配置已导入并立即生效" });
                 }
                 else
                 {
-                    PostToFrontend("toast", new { message = "配置文件格式无效，导入失败" });
+                    PostToAllFrontends("toast", new { message = "配置文件格式无效，导入失败" });
                 }
             }
         }
@@ -670,14 +945,14 @@ public sealed class LyricsHostForm : Form
             if (offsetMs != 0)
             {
                 string sign = offsetMs > 0 ? $"+{offsetMs}" : $"{offsetMs}";
-                PostToFrontend("toast", new { message = $"本地自动校准完成：当前单曲已微调 {sign}ms" });
+                PostToAllFrontends("toast", new { message = $"本地自动校准完成：当前单曲已微调 {sign}ms" });
             }
         });
     }
 
     private void PushCacheStatsToFrontend()
     {
-        PostToFrontend("cache-stats", new
+        PostToAllFrontends("cache-stats", new
         {
             cacheBytes = _pipeline.GetTotalCacheBytes(),
             backupCount = _configStore.GetBackupCount()
@@ -736,6 +1011,15 @@ public sealed class LyricsHostForm : Form
         if (patch.TryGetProperty("opaqueColor", out var oc) && oc.GetString() is string ocs) { cfg.OpaqueColor = ocs; backdropChanged = true; }
         if (patch.TryGetProperty("blurColor", out var bc) && bc.GetString() is string bcs) { cfg.BlurColor = bcs; backdropChanged = true; }
         if (patch.TryGetProperty("acrylicColor", out var ac) && ac.GetString() is string acs) { cfg.AcrylicColor = acs; backdropChanged = true; }
+        if (patch.TryGetProperty("blurStrength", out var bsEl) && bsEl.TryGetDouble(out var bsv))
+        {
+            int clampedStrength = Math.Clamp((int)Math.Round(bsv), 0, 100);
+            if (cfg.BlurStrength != clampedStrength)
+            {
+                cfg.BlurStrength = clampedStrength;
+                if (cfg.BackdropStyle == "blur") backdropChanged = true;
+            }
+        }
 
         cfg.CornerRadius = 0;
         if (patch.TryGetProperty("animationMode", out var am) && am.GetString() is string ams && (ams == "fluid" || ams == "smooth"))
@@ -802,17 +1086,29 @@ public sealed class LyricsHostForm : Form
     private void PushConfigToFrontend()
     {
         _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
-        PostToFrontend("config", _configStore.Current);
+        _configStore.Current.AppleStorefront = _appleApi.Storefront;
+        PostToAllFrontends("config", _configStore.Current);
     }
 
     // ==================== SMTC & LYRICS PIPELINE ====================
 
     private void OnSmtcSnapshotUpdated(PlaybackSnapshot snapshot)
     {
+        if (!snapshot.HasSession)
+        {
+            try { _lyricsCts?.Cancel(); } catch { }
+            _resolvingSongKey = string.Empty;
+            _autoCalibrator.StopSession();
+            _currentLyrics = null;
+            PostToFrontend("lyrics", null);
+            PostToAllFrontends("playback", snapshot);
+            return;
+        }
+
         int songOff = !string.IsNullOrWhiteSpace(snapshot.SongKey)
             && _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var v) ? v : 0;
         _autoCalibrator.UpdatePlaybackState(snapshot, _configStore.Current.GlobalOffsetMs, songOff);
-        PostToFrontend("playback", snapshot);
+        PostToAllFrontends("playback", snapshot);
     }
 
     private void OnSmtcTrackChanged(PlaybackSnapshot snapshot)
@@ -829,7 +1125,7 @@ public sealed class LyricsHostForm : Form
             PrimarySource = "none",
             StatusMessage = "正在并发检索歌词与译文…"
         };
-        PostToFrontend("playback", snapshot);
+        PostToAllFrontends("playback", snapshot);
         PostToFrontend("lyrics", _currentLyrics);
         TriggerLyricsResolution(snapshot, forceRefresh: false);
     }
@@ -897,7 +1193,12 @@ public sealed class LyricsHostForm : Form
                 if (_configStore.Current.AutoCalibrateLatency && doc.Lines.Count >= 4)
                 {
                     int existingSongOff = _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var ev) ? ev : 0;
-                    _autoCalibrator.StartForTrack(snapshot.SongKey, doc, manualTrigger: false, existingManualSongOffsetMs: existingSongOff);
+                    _autoCalibrator.StartForTrack(
+                        snapshot.SongKey,
+                        doc,
+                        manualTrigger: false,
+                        existingManualSongOffsetMs: existingSongOff,
+                        config: _configStore.Current);
                 }
             }
             catch (OperationCanceledException) { }
@@ -1154,7 +1455,7 @@ public sealed class LyricsHostForm : Form
     {
         if (!IsHandleCreated || IsDisposed || _cleanedUp) return;
         var cfg = _configStore.Current;
-        Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb());
+        Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb(), cfg.BlurStrength);
         if (_webView.CoreWebView2 is not null)
         {
             _webView.DefaultBackgroundColor = Color.Transparent;
@@ -1170,35 +1471,11 @@ public sealed class LyricsHostForm : Form
         PushConfigToFrontend();
         if (enable)
         {
-            _tray.ShowBalloon("鼠标穿透已锁定", "按 Ctrl+Alt+L 或右键托盘图标可解锁交互");
+            _tray.ShowBalloon("鼠标穿透已锁定", "右键点击系统托盘图标可随时解锁交互");
         }
     }
 
-    // ==================== GLOBAL HOTKEYS & TRAY ====================
-
-    private void RegisterGlobalHotkeys()
-    {
-        uint ctrlAlt = Win32Interop.MOD_CONTROL | Win32Interop.MOD_ALT | Win32Interop.MOD_NOREPEAT;
-        Win32Interop.RegisterHotKey(Handle, HotkeyToggleLock, ctrlAlt, (uint)Keys.L);
-        Win32Interop.RegisterHotKey(Handle, HotkeyDockLeft, ctrlAlt, (uint)Keys.Left);
-        Win32Interop.RegisterHotKey(Handle, HotkeyDockRight, ctrlAlt, (uint)Keys.Right);
-        Win32Interop.RegisterHotKey(Handle, HotkeyCycleBackdrop, ctrlAlt, (uint)Keys.B);
-        Win32Interop.RegisterHotKey(Handle, HotkeyToggleVisible, ctrlAlt, (uint)Keys.H);
-    }
-
-    private void UnregisterGlobalHotkeys()
-    {
-        if (!IsHandleCreated) return;
-        try
-        {
-            Win32Interop.UnregisterHotKey(Handle, HotkeyToggleLock);
-            Win32Interop.UnregisterHotKey(Handle, HotkeyDockLeft);
-            Win32Interop.UnregisterHotKey(Handle, HotkeyDockRight);
-            Win32Interop.UnregisterHotKey(Handle, HotkeyCycleBackdrop);
-            Win32Interop.UnregisterHotKey(Handle, HotkeyToggleVisible);
-        }
-        catch { }
-    }
+    // ==================== SYSTEM TRAY (ZERO GLOBAL HOTKEYS) ====================
 
     private void WireTrayEvents()
     {
@@ -1236,6 +1513,14 @@ public sealed class LyricsHostForm : Form
             _tray.SyncState(_configStore.Current);
             PushConfigToFrontend();
         };
+        _tray.BlurStrengthRequested += strength =>
+        {
+            _configStore.Current.BlurStrength = Math.Clamp(strength, 0, 100);
+            _configStore.Save();
+            if (_configStore.Current.BackdropStyle == "blur") ApplyBackdropAndCorners();
+            _tray.SyncState(_configStore.Current);
+            PushConfigToFrontend();
+        };
         _tray.AnimationModeRequested += mode =>
         {
             _configStore.Current.AnimationMode = mode;
@@ -1243,14 +1528,7 @@ public sealed class LyricsHostForm : Form
             _tray.SyncState(_configStore.Current);
             PushConfigToFrontend();
         };
-        _tray.OpenSettingsRequested += () =>
-        {
-            if (!Visible) Visible = true;
-            if (_configStore.Current.ClickThrough) SetClickThrough(false);
-            Activate();
-            PushCacheStatsToFrontend();
-            PostToFrontend("open-settings", null);
-        };
+        _tray.OpenSettingsRequested += OpenOrFocusSettingsWindow;
         _tray.OpenSearchRequested += () =>
         {
             if (!Visible) Visible = true;
@@ -1269,50 +1547,9 @@ public sealed class LyricsHostForm : Form
         _tray.ExitRequested += ExitApplication;
     }
 
-    private void CycleBackdropStyle()
-    {
-        int idx = Array.IndexOf(BackdropCycleOrder, _configStore.Current.BackdropStyle);
-        string next = BackdropCycleOrder[(idx + 1) % BackdropCycleOrder.Length];
-        _configStore.Current.BackdropStyle = next;
-        _configStore.Save();
-        ApplyBackdropAndCorners();
-        _tray.SyncState(_configStore.Current);
-        PushConfigToFrontend();
-    }
-
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == Win32Interop.WM_HOTKEY)
-        {
-            int id = m.WParam.ToInt32();
-            switch (id)
-            {
-                case HotkeyToggleLock:
-                    SetClickThrough(!_configStore.Current.ClickThrough);
-                    return;
-                case HotkeyDockLeft:
-                    _configStore.Current.LayoutMode = "dock-left";
-                    _configStore.Save();
-                    ApplyLayoutGeometry(animate: true);
-                    _tray.SyncState(_configStore.Current);
-                    PushConfigToFrontend();
-                    return;
-                case HotkeyDockRight:
-                    _configStore.Current.LayoutMode = "dock-right";
-                    _configStore.Save();
-                    ApplyLayoutGeometry(animate: true);
-                    _tray.SyncState(_configStore.Current);
-                    PushConfigToFrontend();
-                    return;
-                case HotkeyCycleBackdrop:
-                    CycleBackdropStyle();
-                    return;
-                case HotkeyToggleVisible:
-                    Visible = !Visible;
-                    return;
-            }
-        }
-        else if (m.Msg == Win32Interop.WM_DWMCOLORIZATIONCOLORCHANGED)
+        if (m.Msg == Win32Interop.WM_DWMCOLORIZATIONCOLORCHANGED)
         {
             // Real-time Windows system accent color sync
             string nextAccent = Win32Interop.GetWindowsAccentColorHex();
@@ -1362,7 +1599,9 @@ public sealed class LyricsHostForm : Form
         try { _saveBoundsDebounce.Stop(); _saveBoundsDebounce.Dispose(); } catch { }
         try { _slideTimer.Dispose(); } catch { }
         try { SaveFloatingGeometry(); } catch { }
-        UnregisterGlobalHotkeys();
+        try { if (_splashForm is { IsDisposed: false }) { _splashForm.Close(); _splashForm.Dispose(); } } catch { }
+        try { if (_settingsWindow is { IsDisposed: false }) { _settingsWindow.Close(); _settingsWindow.Dispose(); } } catch { }
+        try { if (_appleLoginWindow is { IsDisposed: false }) { _appleLoginWindow.Close(); _appleLoginWindow.Dispose(); } } catch { }
         try { _tray.Dispose(); } catch { }
         try { _smtc.Dispose(); } catch { }
         try { _cacheService.Dispose(); } catch { }

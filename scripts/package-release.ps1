@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds the standalone Windows x64 single-file AppleMusicLyrics.exe (v1.2.0) with embedded
+  Builds the standalone Windows x64 single-file AppleMusicLyrics.exe (v1.3.0) with embedded
   frontend assets, multi-resolution icon, PE metadata, Authenticode signature, and SHA256SUMS.txt.
   Does NOT use UPX or any third-party executable packers (prevents Defender heuristic false positives).
 #>
@@ -64,6 +64,10 @@ if (-not (Test-Path $exePath)) { throw "Expected single-file output missing: $ex
 $sizeMb = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
 Write-Host "[3/4] Published single-file exe: $exePath ($sizeMb MB)" -ForegroundColor Green
 
+$rootExePath = Join-Path $root 'AppleMusicLyrics.exe'
+Get-Process -Name 'AppleMusicLyrics' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
 if (-not $SkipSign) {
     Write-Host '[4/4] Signing executable with SHA-256 Authenticode & generating SHA256SUMS.txt...' -ForegroundColor Cyan
     & (Join-Path $PSScriptRoot 'sign-exe.ps1') -ExePath $exePath -PfxPath $PfxPath -PfxPassword $PfxPassword
@@ -72,4 +76,5 @@ if (-not $SkipSign) {
     "$hash  AppleMusicLyrics.exe" | Set-Content -Path (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ASCII
 }
 
-Write-Host "Release package ready in: $distDir" -ForegroundColor Green
+Copy-Item -Path $exePath -Destination $rootExePath -Force
+Write-Host "Release package ready in: $distDir and $rootExePath" -ForegroundColor Green

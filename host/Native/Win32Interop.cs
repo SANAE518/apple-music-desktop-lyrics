@@ -18,7 +18,6 @@ public static class Win32Interop
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
     public const int WM_ERASEBKGND = 0x0014;
-    public const int WM_HOTKEY = 0x0312;
     public const int WM_DPICHANGED = 0x02E0;
     public const int WM_DISPLAYCHANGE = 0x007E;
     public const int WM_SETTINGCHANGE = 0x001A;
@@ -52,13 +51,6 @@ public static class Win32Interop
     public static readonly IntPtr HWND_TOPMOST = new(-1);
     public static readonly IntPtr HWND_NOTOPMOST = new(-2);
 
-    // Hotkey modifiers
-    public const uint MOD_ALT = 0x0001;
-    public const uint MOD_CONTROL = 0x0002;
-    public const uint MOD_SHIFT = 0x0004;
-    public const uint MOD_WIN = 0x0008;
-    public const uint MOD_NOREPEAT = 0x4000;
-
     // DWM attributes
     public const int DWMWA_NCRENDERING_POLICY = 2;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -67,6 +59,7 @@ public static class Win32Interop
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
 
     public const int DWMWCP_DONOTROUND = 1;
+    public const int DWMWCP_ROUND = 2;
     public const uint DWMWA_COLOR_NONE = 0xFFFFFFFE;
 
     public const int DWMSBT_NONE = 1;
@@ -154,12 +147,6 @@ public static class Win32Interop
 
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
@@ -310,6 +297,29 @@ public static class Win32Interop
     }
 
     /// <summary>
+    /// v1.3 Independent Settings Window frameless rounded frame:
+    ///   - Enables Windows 11 native rounded corners (DWMWCP_ROUND) exclusively for the standalone settings window.
+    ///   - Applies immersive dark mode and clears the default bright DWM outline so the CSS 1px inner stroke stays crisp.
+    ///   - NEVER used by the main lyrics overlay, which strictly enforces DWMWCP_DONOTROUND in ApplyBackdrop.
+    /// </summary>
+    public static void ApplySettingsWindowFrame(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            int dark = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+            int round = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+
+            uint noBorder = DWMWA_COLOR_NONE;
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
+        }
+        catch { }
+    }
+
+    /// <summary>
     /// v1.2 Backdrop Engine:
     ///   - Strictly enforces 90° square corners (DWMWCP_DONOTROUND) & zero DWM border across all 5 states.
     ///   - Fixes Windows 11 22H2+ "Blur" solid-black bug by clearing conflicting flags and using supported
@@ -317,7 +327,7 @@ public static class Win32Interop
     ///     instead of deprecated ACCENT_ENABLE_BLURBEHIND which black-screens under Win11 DWM + WebView2.
     ///   - Explicitly flushes DWM material to ACCENT_DISABLED in Clear / Normal / Opaque modes.
     /// </summary>
-    public static void ApplyBackdrop(IntPtr hwnd, string style, string argbHex)
+    public static void ApplyBackdrop(IntPtr hwnd, string style, string argbHex, int blurStrengthPercent = 50)
     {
         if (hwnd == IntPtr.Zero) return;
 
@@ -350,15 +360,33 @@ public static class Win32Interop
 
             var (a, r, g, b) = ParseArgbHex(argbHex);
             bool isWin11 = Environment.OSVersion.Version.Build >= 22000;
+            int strength = Math.Clamp(blurStrengthPercent, 0, 100);
 
             if (style == "blur")
             {
-                // On Win11 22H2+, legacy ACCENT_ENABLE_BLURBEHIND renders opaque black with WebView2!
-                // Using ACCENT_ENABLE_ACRYLICBLURBEHIND with low tint alpha (1..160, AccentFlags=0) yields
-                // clean real-time wallpaper Gaussian blur that reliably reveals and softens the desktop behind it.
-                if (isWin11)
+                if (strength <= 4)
                 {
-                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(a * 0.55), 1, 150);
+                    // 0% strength: clear wallpaper transparency with zero Gaussian blur
+                    byte clearAlpha = (byte)Math.Clamp((int)Math.Round(a * 0.08), 1, 24);
+                    SetAccentPolicy(hwnd, new AccentPolicy
+                    {
+                        AccentState = AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT,
+                        AccentFlags = 0,
+                        GradientColor = ToAbgr(clearAlpha, r, g, b),
+                        AnimationId = 0
+                    });
+                }
+                else if (isWin11)
+                {
+                    // On Win11 22H2+, legacy ACCENT_ENABLE_BLURBEHIND renders opaque black with WebView2!
+                    // Using ACCENT_ENABLE_ACRYLICBLURBEHIND with AccentFlags=0 yields real-time wallpaper
+                    // Gaussian blur. BlurStrength anchors 50% to the classic airy blur and smoothly deepens
+                    // the frosted veil up to 100% (+135 alpha), or thins it toward clear glass near 0%.
+                    double baseAlpha = Math.Max(2.0, a * 0.55);
+                    double strengthFactor = strength <= 50
+                        ? 0.08 + (strength / 50.0) * 0.92
+                        : 1.0 + ((strength - 50) / 50.0) * (135.0 / baseAlpha);
+                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(baseAlpha * strengthFactor), 1, 235);
                     SetAccentPolicy(hwnd, new AccentPolicy
                     {
                         AccentState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND,
@@ -369,11 +397,13 @@ public static class Win32Interop
                 }
                 else
                 {
+                    double s = strength / 100.0;
+                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(Math.Max(1.0, (double)a) * (0.25 + s * 0.9)), 1, 235);
                     SetAccentPolicy(hwnd, new AccentPolicy
                     {
                         AccentState = AccentState.ACCENT_ENABLE_BLURBEHIND,
                         AccentFlags = 0,
-                        GradientColor = ToAbgr(Math.Max((byte)1, a), r, g, b),
+                        GradientColor = ToAbgr(blurAlpha, r, g, b),
                         AnimationId = 0
                     });
                 }

@@ -50,11 +50,14 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
           <div className="track-meta">
             <div className="track-title">
-              {playback?.hasSession && playback.title ? playback.title : 'Apple Music 桌面歌词'}
+              {playback?.hasSession && playback.title
+                ? playback.title
+                : '未检测到 Apple Music 程序开启'}
             </div>
             <div className="track-sub">
-              {playback?.hasSession && playback.artist ? playback.artist : '等待媒体播放'}
-              {lyrics?.statusMessage ? ` · ${lyrics.statusMessage}` : ''}
+              {playback?.hasSession && playback.artist
+                ? `${playback.artist}${lyrics?.statusMessage ? ` · ${lyrics.statusMessage}` : ''}`
+                : '点击此处可直接启动 Apple Music'}
             </div>
           </div>
         </button>
@@ -71,7 +74,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             className={`lg-icon-btn ${config.layoutMode === 'dock-left' && !dragMode ? 'active' : ''}`}
-            title="左侧停靠 (Ctrl+Alt+←)"
+            title="左侧停靠"
             onClick={() => {
               if (dragMode) onToggleDragMode();
               postToHost('update-config', { layoutMode: 'dock-left' });
@@ -81,7 +84,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             className={`lg-icon-btn ${config.layoutMode === 'dock-right' && !dragMode ? 'active' : ''}`}
-            title="右侧停靠 (Ctrl+Alt+→)"
+            title="右侧停靠"
             onClick={() => {
               if (dragMode) onToggleDragMode();
               postToHost('update-config', { layoutMode: 'dock-right' });
@@ -105,7 +108,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             className="lg-icon-btn"
-            title="锁定鼠标穿透 (Ctrl+Alt+L)"
+            title="锁定鼠标穿透（锁定后右键系统托盘图标可解锁）"
             onClick={() => {
               if (dragMode) onToggleDragMode();
               postToHost('toggle-click-through');
@@ -115,7 +118,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
           <button
             className="lg-icon-btn"
-            title="打开设置面板"
+            title="打开独立设置窗口"
             onClick={() => {
               if (dragMode) onToggleDragMode();
               onOpenSettings();

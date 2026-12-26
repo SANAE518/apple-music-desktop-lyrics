@@ -24,6 +24,7 @@ export interface AppConfig {
   opaqueColor: string;
   blurColor: string;
   acrylicColor: string;
+  blurStrength: number;
   useSystemAccent: boolean;
   systemAccentHex: string;
   customColorSlots: string[];
@@ -44,6 +45,7 @@ export interface AppConfig {
   globalOffsetMs: number;
   songOffsetsMs: Record<string, number>;
   hasAppleMusicToken?: boolean;
+  appleStorefront?: string;
 }
 
 export interface CacheStats {
@@ -51,13 +53,25 @@ export interface CacheStats {
   backupCount: number;
 }
 
+export interface SettingsWindowState {
+  maximized: boolean;
+}
+
 export interface AutoCalibrationStatus {
   state: 'idle' | 'listening' | 'calibrated' | 'low-confidence' | 'disabled' | 'unavailable';
   songKey: string;
+  lyricSource?: string;
+  audioDeviceName?: string;
+  rawEstimatedOffsetMs?: number;
   suggestedOffsetMs: number;
   appliedOffsetMs: number;
+  learnedBiasMs?: number;
+  learnedSamples?: number;
   confidence: number;
   endpointLatencyMs: number;
+  canFeedback?: boolean;
+  feedbackState?: '' | 'accurate' | 'faster' | 'slower';
+  feedbackMessage?: string;
   message: string;
 }
 
@@ -146,6 +160,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   opaqueColor: '#FF18181C',
   blurColor: '#2418181E',
   acrylicColor: '#781A1A22',
+  blurStrength: 50,
   useSystemAccent: false,
   systemAccentHex: '#FA243C',
   customColorSlots: ['', '', '', '', ''],
@@ -166,6 +181,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   globalOffsetMs: 0,
   songOffsetsMs: {},
   hasAppleMusicToken: false,
+  appleStorefront: '',
 };
 
 export function resolveEffectiveAlign(cfg: AppConfig): 'left' | 'center' | 'right' {

@@ -188,16 +188,22 @@ public sealed class SmtcMediaService : IDisposable
             }
         }
 
-        chosen ??= _manager.GetCurrentSession();
-        if (chosen is null && sessions is { Count: > 0 })
-            chosen = sessions[0];
-
+        // v1.3 Strict Filter (Section 2.2, Fig 10):
+        // NEVER fall back to GetCurrentSession() or unrelated apps (e.g. browser / Electron app://./renderer/index.html).
         if (!ReferenceEquals(_currentSession, chosen))
         {
             DetachSession(_currentSession);
             _currentSession = chosen;
             AttachSession(_currentSession);
             _clock.Reset();
+            if (_currentSession is null)
+            {
+                _lastSongKey = string.Empty;
+                _cachedCoverDataUrl = null;
+                _cachedCoverHash = null;
+                _previousSongCoverHash = null;
+                _coverResolvedForCurrentSong = false;
+            }
         }
 
         return Task.CompletedTask;
@@ -307,6 +313,7 @@ public sealed class SmtcMediaService : IDisposable
             var empty = new PlaybackSnapshot
             {
                 HasSession = false,
+                IsAppleMusic = false,
                 PlaybackStatus = "Closed",
                 AnchorUnixMs = nowUnixMs
             };
@@ -317,7 +324,23 @@ public sealed class SmtcMediaService : IDisposable
         }
 
         string appId = _currentSession.SourceAppUserModelId ?? string.Empty;
-        bool isAppleMusic = IsAppleMusicAppId(appId);
+        if (!IsAppleMusicAppId(appId))
+        {
+            DetachSession(_currentSession);
+            _currentSession = null;
+            var empty = new PlaybackSnapshot
+            {
+                HasSession = false,
+                IsAppleMusic = false,
+                PlaybackStatus = "Closed",
+                AnchorUnixMs = nowUnixMs
+            };
+            bool changed = _lastSnapshot.HasSession || forceEmit;
+            _lastSnapshot = empty;
+            if (changed) SnapshotUpdated?.Invoke(empty);
+            return;
+        }
+        bool isAppleMusic = true;
         var playbackInfo = _currentSession.GetPlaybackInfo();
         var timeline = _currentSession.GetTimelineProperties();
 

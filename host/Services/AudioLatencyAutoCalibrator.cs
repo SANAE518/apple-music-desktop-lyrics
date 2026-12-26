@@ -7,10 +7,18 @@ public sealed class AutoCalibrationStatus
 {
     public string State { get; set; } = "idle"; // "idle" | "listening" | "calibrated" | "low-confidence" | "disabled" | "unavailable"
     public string SongKey { get; set; } = string.Empty;
+    public string LyricSource { get; set; } = string.Empty;
+    public string AudioDeviceName { get; set; } = string.Empty;
+    public int RawEstimatedOffsetMs { get; set; }
     public int SuggestedOffsetMs { get; set; }
     public int AppliedOffsetMs { get; set; }
+    public int LearnedBiasMs { get; set; }
+    public int LearnedSamples { get; set; }
     public double Confidence { get; set; }
     public int EndpointLatencyMs { get; set; }
+    public bool CanFeedback { get; set; }
+    public string FeedbackState { get; set; } = string.Empty; // "" | "accurate" | "faster" | "slower"
+    public string FeedbackMessage { get; set; } = string.Empty;
     public string Message { get; set; } = string.Empty;
 }
 
@@ -75,10 +83,17 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
         string songKey,
         LyricDocumentDto lyrics,
         bool manualTrigger,
-        int existingManualSongOffsetMs)
+        int existingManualSongOffsetMs,
+        AppConfig? config = null)
     {
         if (_disposed || string.IsNullOrWhiteSpace(songKey) || lyrics.Lines.Count < 4)
             return;
+
+        string lyricSource = NormalizeSourceBucket(lyrics.PrimarySource);
+        string deviceName = QueryDefaultAudioDeviceName();
+        var bucket = LookupLearningBucket(config, lyricSource, deviceName);
+        int learnedBias = bucket is { SampleCount: > 0 } ? (int)Math.Round(bucket.BiasMs) : 0;
+        int learnedSamples = bucket?.SampleCount ?? 0;
 
         // If user already dialed a custom manual offset for this track and this wasn't an explicit manual recalibration, respect it!
         if (!manualTrigger && existingManualSongOffsetMs != 0)
@@ -87,9 +102,16 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
             {
                 State = "calibrated",
                 SongKey = songKey,
+                LyricSource = lyricSource,
+                AudioDeviceName = deviceName,
+                RawEstimatedOffsetMs = existingManualSongOffsetMs,
+                SuggestedOffsetMs = existingManualSongOffsetMs,
                 AppliedOffsetMs = existingManualSongOffsetMs,
+                LearnedBiasMs = learnedBias,
+                LearnedSamples = learnedSamples,
                 Confidence = 1.0,
                 EndpointLatencyMs = LastStatus.EndpointLatencyMs,
+                CanFeedback = true,
                 Message = $"使用已保存的单曲偏移 ({FormatSigned(existingManualSongOffsetMs)})"
             });
             return;
@@ -112,14 +134,146 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
 
         if (intervals.Count < 4) return;
 
+        double confidenceFloor = bucket is not null ? Math.Clamp(bucket.ConfidenceFloor, 1.60, 2.35) : MinPeakZScore;
+        double bucketBias = bucket is { SampleCount: > 0 } ? Math.Clamp(bucket.BiasMs, -1200.0, 1200.0) : 0.0;
+
         var token = cts.Token;
-        _captureTask = Task.Run(() => RunCalibrationLoop(songKey, intervals, manualTrigger, token), token);
+        _captureTask = Task.Run(
+            () => RunCalibrationLoop(songKey, lyricSource, deviceName, intervals, manualTrigger, bucketBias, learnedSamples, confidenceFloor, token),
+            token);
+    }
+
+    /// <summary>
+    /// v1.3 Delay Feedback & Cross-Track EMA Learning (Section 2.3.3, Fig 9):
+    ///   - "faster"  : steps current track offset by -150ms immediately
+    ///   - "slower"  : steps current track offset by +150ms immediately
+    ///   - "accurate": locks current track offset as high-confidence verified value
+    ///   Updates the per-(lyricSource | audioDevice) EMA model so future songs learn from user feedback.
+    /// </summary>
+    public int ApplyUserFeedback(
+        AppConfig config,
+        string songKey,
+        string? fallbackLyricSource,
+        string action,
+        out string toastMessage)
+    {
+        toastMessage = "已记录学习";
+        if (string.IsNullOrWhiteSpace(songKey))
+            return 0;
+
+        int currentOffset = config.SongOffsetsMs.TryGetValue(songKey, out var existing) ? existing : 0;
+        int nextOffset = action switch
+        {
+            "faster" => Math.Clamp(currentOffset - 150, -3000, 3000),
+            "slower" => Math.Clamp(currentOffset + 150, -3000, 3000),
+            _ => currentOffset
+        };
+
+        if (nextOffset == 0) config.SongOffsetsMs.Remove(songKey);
+        else config.SongOffsetsMs[songKey] = nextOffset;
+
+        string lyricSource = !string.IsNullOrWhiteSpace(LastStatus.LyricSource) && string.Equals(LastStatus.SongKey, songKey, StringComparison.OrdinalIgnoreCase)
+            ? LastStatus.LyricSource
+            : NormalizeSourceBucket(fallbackLyricSource);
+        string deviceName = !string.IsNullOrWhiteSpace(LastStatus.AudioDeviceName)
+            ? LastStatus.AudioDeviceName
+            : QueryDefaultAudioDeviceName();
+
+        string bucketKey = BuildBucketKey(lyricSource, deviceName);
+        config.DelayLearningModel ??= new(StringComparer.OrdinalIgnoreCase);
+        if (!config.DelayLearningModel.TryGetValue(bucketKey, out var bucket))
+        {
+            bucket = new DelayLearningBucket();
+            config.DelayLearningModel[bucketKey] = bucket;
+        }
+
+        // Compute residual error between user's verified offset and raw auto-estimate (or 0 if uncalibrated)
+        int rawBase = string.Equals(LastStatus.SongKey, songKey, StringComparison.OrdinalIgnoreCase)
+            ? LastStatus.RawEstimatedOffsetMs
+            : 0;
+        double residual = Math.Clamp(nextOffset - rawBase, -1200, 1200);
+
+        // Adaptive EMA smoothing: faster adaptation on first few samples, stable smoothing thereafter
+        double alpha = bucket.SampleCount < 3 ? 0.45 : 0.25;
+        if (bucket.SampleCount == 0)
+            bucket.BiasMs = residual;
+        else
+            bucket.BiasMs = Math.Clamp(alpha * residual + (1.0 - alpha) * bucket.BiasMs, -1200.0, 1200.0);
+
+        bucket.SampleCount++;
+        bucket.LastUpdatedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        if (action == "accurate")
+        {
+            bucket.ConfirmedAccurateCount++;
+            bucket.ConfidenceFloor = Math.Clamp(bucket.ConfidenceFloor - 0.04, 1.65, 2.35);
+            toastMessage = $"已记录学习（当前偏移 {FormatSigned(nextOffset)} 已锁定为准确值）";
+        }
+        else
+        {
+            bucket.CorrectionCount++;
+            // If raw estimate was far off (>=300ms), tighten the confidence floor slightly to avoid wild auto-jumps
+            if (Math.Abs(residual) >= 300)
+                bucket.ConfidenceFloor = Math.Clamp(bucket.ConfidenceFloor + 0.08, 1.65, 2.35);
+            string dirLabel = action == "faster" ? "偏快纠偏 -150ms" : "偏慢纠偏 +150ms";
+            toastMessage = $"{dirLabel}，当前单曲偏移 {FormatSigned(nextOffset)}（已写入学习模型）";
+        }
+
+        AppLogger.Log($"DelayLearning [{bucketKey}]: action={action}, nextOffset={nextOffset}ms, rawBase={rawBase}ms, emaBias={bucket.BiasMs:F0}ms, samples={bucket.SampleCount}, floor={bucket.ConfidenceFloor:F2}");
+
+        PublishStatus(new AutoCalibrationStatus
+        {
+            State = "calibrated",
+            SongKey = songKey,
+            LyricSource = lyricSource,
+            AudioDeviceName = deviceName,
+            RawEstimatedOffsetMs = rawBase,
+            SuggestedOffsetMs = nextOffset,
+            AppliedOffsetMs = nextOffset,
+            LearnedBiasMs = (int)Math.Round(bucket.BiasMs),
+            LearnedSamples = bucket.SampleCount,
+            Confidence = action == "accurate" ? 1.0 : Math.Max(LastStatus.Confidence, 0.75),
+            EndpointLatencyMs = LastStatus.EndpointLatencyMs,
+            CanFeedback = true,
+            FeedbackState = action,
+            FeedbackMessage = action == "accurate"
+                ? $"已记录学习（累计学习 {bucket.SampleCount} 次，音源修正 {FormatSigned((int)Math.Round(bucket.BiasMs))}）"
+                : $"已即时微调至 {FormatSigned(nextOffset)}（可继续点击细调，精准后点「很准确」）",
+            Message = $"当前单曲偏移 {FormatSigned(nextOffset)}（设备延迟 {LastStatus.EndpointLatencyMs}ms）"
+        });
+
+        return nextOffset;
+    }
+
+    public static string NormalizeSourceBucket(string? primarySource) => (primarySource ?? string.Empty).ToLowerInvariant() switch
+    {
+        "apple-api" or "apple-cache" => "apple",
+        "amll-db" => "amll",
+        "netease" => "netease",
+        "qq" => "qq",
+        "lrclib" => "lrclib",
+        _ => "other"
+    };
+
+    private static string BuildBucketKey(string lyricSource, string deviceName)
+        => $"{lyricSource}|{deviceName.Trim().ToLowerInvariant()}";
+
+    private static DelayLearningBucket? LookupLearningBucket(AppConfig? config, string lyricSource, string deviceName)
+    {
+        if (config?.DelayLearningModel is null) return null;
+        string key = BuildBucketKey(lyricSource, deviceName);
+        return config.DelayLearningModel.TryGetValue(key, out var b) ? b : null;
     }
 
     private void RunCalibrationLoop(
         string songKey,
+        string lyricSource,
+        string deviceName,
         List<(double Start, double End)> intervals,
         bool manualTrigger,
+        double learnedBiasMs,
+        int learnedSamples,
+        double confidenceFloor,
         CancellationToken ct)
     {
         try
@@ -129,6 +283,11 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
             {
                 State = "listening",
                 SongKey = songKey,
+                LyricSource = lyricSource,
+                AudioDeviceName = deviceName,
+                LearnedBiasMs = (int)Math.Round(learnedBiasMs),
+                LearnedSamples = learnedSamples,
+                CanFeedback = false,
                 Message = "正在本地监听人声包络以自动识别歌词延迟…"
             });
 
@@ -162,7 +321,12 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
                 {
                     State = "unavailable",
                     SongKey = songKey,
+                    LyricSource = lyricSource,
+                    AudioDeviceName = deviceName,
+                    LearnedBiasMs = (int)Math.Round(learnedBiasMs),
+                    LearnedSamples = learnedSamples,
                     EndpointLatencyMs = endpointMs,
+                    CanFeedback = true,
                     Message = "未检测到活跃音频输出设备，保持默认 0ms"
                 });
                 return;
@@ -170,33 +334,53 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
 
             if (frames.Count < 180 || !HasEnoughLyricContrast(frames, intervals))
             {
+                int fallbackLearned = learnedSamples >= 2 ? SnapTo50((int)Math.Round(learnedBiasMs)) : 0;
                 PublishStatus(new AutoCalibrationStatus
                 {
                     State = "low-confidence",
                     SongKey = songKey,
+                    LyricSource = lyricSource,
+                    AudioDeviceName = deviceName,
+                    RawEstimatedOffsetMs = 0,
+                    SuggestedOffsetMs = fallbackLearned,
+                    AppliedOffsetMs = fallbackLearned,
+                    LearnedBiasMs = (int)Math.Round(learnedBiasMs),
+                    LearnedSamples = learnedSamples,
                     EndpointLatencyMs = endpointMs,
-                    Message = $"当前人声段落样本不足（音频输出延迟约 {endpointMs}ms），保持默认 0ms"
+                    CanFeedback = true,
+                    Message = $"当前人声段落样本不足（音频输出延迟约 {endpointMs}ms），保持 {FormatSigned(fallbackLearned)}"
                 });
                 return;
             }
 
-            var (bestLagMs, zScore) = EstimateLagByCrossCorrelation(frames, intervals);
+            var (rawLagMs, zScore) = EstimateLagByCrossCorrelation(frames, intervals);
             double confidence = Math.Clamp((zScore - 1.0) / 2.2, 0.0, 0.99);
 
-            AppLogger.Log($"AutoCalibrator [{songKey}]: frames={frames.Count}, endpoint={endpointMs}ms, bestLag={bestLagMs}ms, z={zScore:F2}, conf={confidence:P0}");
+            // Apply learned cross-track EMA bias to suppress systematic drift (e.g. preventing repeated +1500ms errors!)
+            int adjustedLagMs = learnedSamples > 0
+                ? SnapTo50(Math.Clamp((int)Math.Round(rawLagMs + learnedBiasMs), MinLagMs, MaxLagMs))
+                : rawLagMs;
 
-            if (zScore >= MinPeakZScore && Math.Abs(bestLagMs) <= MaxLagMs)
+            AppLogger.Log($"AutoCalibrator [{songKey} | {lyricSource} | {deviceName}]: frames={frames.Count}, endpoint={endpointMs}ms, rawLag={rawLagMs}ms, learnedBias={learnedBiasMs:F0}ms, adjusted={adjustedLagMs}ms, z={zScore:F2}/{confidenceFloor:F2}, conf={confidence:P0}");
+
+            if (zScore >= confidenceFloor && Math.Abs(adjustedLagMs) <= MaxLagMs)
             {
                 // Snap tiny ±50ms jitter to 0ms when already in sync
-                int applied = Math.Abs(bestLagMs) <= 50 ? 0 : bestLagMs;
+                int applied = Math.Abs(adjustedLagMs) <= 50 ? 0 : adjustedLagMs;
                 PublishStatus(new AutoCalibrationStatus
                 {
                     State = "calibrated",
                     SongKey = songKey,
-                    SuggestedOffsetMs = bestLagMs,
+                    LyricSource = lyricSource,
+                    AudioDeviceName = deviceName,
+                    RawEstimatedOffsetMs = rawLagMs,
+                    SuggestedOffsetMs = adjustedLagMs,
                     AppliedOffsetMs = applied,
+                    LearnedBiasMs = (int)Math.Round(learnedBiasMs),
+                    LearnedSamples = learnedSamples,
                     Confidence = Math.Round(confidence, 2),
                     EndpointLatencyMs = endpointMs,
+                    CanFeedback = true,
                     Message = applied == 0
                         ? $"已自动校验：当前歌词与人声已对齐（设备延迟 {endpointMs}ms，置信度 {Math.Round(confidence * 100)}%）"
                         : $"已自动校准单曲偏移 {FormatSigned(applied)}（设备延迟 {endpointMs}ms，置信度 {Math.Round(confidence * 100)}%）"
@@ -205,16 +389,29 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
             }
             else
             {
+                int fallbackLearned = learnedSamples >= 2 ? SnapTo50((int)Math.Round(learnedBiasMs)) : 0;
                 PublishStatus(new AutoCalibrationStatus
                 {
                     State = "low-confidence",
                     SongKey = songKey,
-                    SuggestedOffsetMs = bestLagMs,
-                    AppliedOffsetMs = 0,
+                    LyricSource = lyricSource,
+                    AudioDeviceName = deviceName,
+                    RawEstimatedOffsetMs = rawLagMs,
+                    SuggestedOffsetMs = adjustedLagMs,
+                    AppliedOffsetMs = fallbackLearned,
+                    LearnedBiasMs = (int)Math.Round(learnedBiasMs),
+                    LearnedSamples = learnedSamples,
                     Confidence = Math.Round(confidence, 2),
                     EndpointLatencyMs = endpointMs,
-                    Message = $"伴奏较强/置信度偏低（{Math.Round(confidence * 100)}%），保持当前偏移不强行改动"
+                    CanFeedback = true,
+                    Message = fallbackLearned != 0
+                        ? $"伴奏较强/置信度偏低（{Math.Round(confidence * 100)}%），已沿用历史学习修正 {FormatSigned(fallbackLearned)}"
+                        : $"伴奏较强/置信度偏低（{Math.Round(confidence * 100)}%），保持当前偏移不强行改动"
                 });
+                if (fallbackLearned != 0)
+                {
+                    TrackOffsetCalibrated?.Invoke(songKey, fallbackLearned, confidence);
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -222,6 +419,35 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
         {
             AppLogger.Log($"AudioLatencyAutoCalibrator error: {ex.Message}");
         }
+    }
+
+    private static int SnapTo50(int ms) => (int)Math.Round(ms / 50.0) * 50;
+
+    public static string QueryDefaultAudioDeviceName()
+    {
+        IMMDeviceEnumerator? enumerator = null;
+        IMMDevice? device = null;
+        try
+        {
+            enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+            int hr = enumerator.GetDefaultAudioEndpoint(0 /* eRender */, 1 /* eMultimedia */, out device);
+            if (hr == 0 && device is not null)
+            {
+                hr = device.GetId(out string id);
+                if (hr == 0 && !string.IsNullOrWhiteSpace(id))
+                {
+                    // Short deterministic endpoint key (avoids fragile PropVariant marshaling across architectures)
+                    return id.Length > 28 ? id[^28..] : id;
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (device is not null) try { Marshal.ReleaseComObject(device); } catch { }
+            if (enumerator is not null) try { Marshal.ReleaseComObject(enumerator); } catch { }
+        }
+        return "default-audio";
     }
 
     private double GetLiveSongPositionMs(out bool isPlaying)
@@ -584,6 +810,8 @@ public sealed class AudioLatencyAutoCalibrator : IDisposable
     private interface IMMDevice
     {
         int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
     }
 
     [Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

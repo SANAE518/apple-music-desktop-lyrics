@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Palette } from 'lucide-react';
 import { argbHexToRgba, rgbaToArgbHex, type BackdropStyle } from '../types';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface ColorWheelPickerProps {
   backdropStyle: BackdropStyle;
@@ -204,10 +205,10 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
             title={`当前系统主题色 ${systemAccentHex}`}
           />
         </span>
-        <input
-          type="checkbox"
+        <ToggleSwitch
           checked={useSystemAccent}
-          onChange={(e) => onToggleSystemAccent(e.target.checked)}
+          onChange={onToggleSystemAccent}
+          ariaLabel="跟随 Windows 系统主题色"
         />
       </div>
 
@@ -263,6 +264,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
               type="range"
               min={0}
               max={100}
+              style={{ ['--pct' as string]: `${Math.round(hsv.v * 100)}%` }}
               value={Math.round(hsv.v * 100)}
               onChange={(e) => handleBrightnessChange(Number(e.target.value))}
             />
@@ -278,6 +280,9 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
                 type="range"
                 min={6}
                 max={240}
+                style={{
+                  ['--pct' as string]: `${Math.round(((Math.min(240, Math.max(6, alpha255)) - 6) / 234) * 100)}%`,
+                }}
                 value={alpha255}
                 onChange={(e) => onChangeArgb(rgbaToArgbHex(hexRgb, Number(e.target.value)))}
               />
