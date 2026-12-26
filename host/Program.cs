@@ -19,7 +19,7 @@ internal static class Program
             e.SetObserved();
         };
 
-        AppLogger.Log("AppleMusicLyrics v1.4.0 starting...");
+        AppLogger.Log($"AppleMusicLyrics v{AppLogger.AppVersion} starting...");
 
         _singleInstanceMutex = new Mutex(true, "Local\\AppleMusicDesktopLyrics_SingleInstance_v1", out bool createdNew);
         if (!createdNew)
@@ -53,8 +53,9 @@ internal static class Program
             var onlineService = new OnlineLyricsService(http);
             var pipeline = new LyricsPipelineService(cacheService, appleApi, onlineService, configStore);
             var autoCalibrator = new AudioLatencyAutoCalibrator();
+            var updateService = new UpdateService(http);
 
-            using var form = new LyricsHostForm(configStore, smtc, cacheService, appleApi, pipeline, autoCalibrator);
+            using var form = new LyricsHostForm(configStore, smtc, cacheService, appleApi, pipeline, autoCalibrator, updateService);
             Application.Run(form);
             AppLogger.Log("Application exited cleanly.");
         }

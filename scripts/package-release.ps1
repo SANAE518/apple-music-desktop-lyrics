@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Builds the standalone Windows x64 single-file AppleMusicLyrics.exe (v1.3.0) with embedded
   frontend assets, multi-resolution icon, PE metadata, Authenticode signature, and SHA256SUMS.txt.
@@ -77,4 +77,28 @@ if (-not $SkipSign) {
 }
 
 Copy-Item -Path $exePath -Destination $rootExePath -Force
+
+# Generate GitHub Releases latest.json manifest for v1.5 auto-update loop
+$csprojXml = [xml](Get-Content (Join-Path $hostDir 'AppleMusicLyrics.csproj'))
+$appVer = ($csprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+if (-not $appVer) { $appVer = '1.5.0' }
+$finalHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+$downloadUrl = "https://github.com/SANAE518/apple-music-desktop-lyrics/releases/download/v$appVer/AppleMusicLyrics.exe"
+$manifestObj = [ordered]@{
+    version      = $appVer
+    notes        = "Apple Music 桌面歌词 v$appVer 更新发布"
+    pub_date     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    url          = $downloadUrl
+    sha256       = $finalHash
+    release_page = "https://github.com/SANAE518/apple-music-desktop-lyrics/releases/tag/v$appVer"
+    platforms    = [ordered]@{
+        'windows-x86_64' = [ordered]@{
+            url    = $downloadUrl
+            sha256 = $finalHash
+        }
+    }
+}
+$manifestObj | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'latest.json') -Encoding UTF8
+Write-Host "Generated update manifest: $(Join-Path $distDir 'latest.json') (v$appVer)" -ForegroundColor Cyan
+
 Write-Host "Release package ready in: $distDir and $rootExePath" -ForegroundColor Green

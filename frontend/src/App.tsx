@@ -5,6 +5,7 @@ import {
   DEFAULT_CONFIG,
   getEffectiveArgb,
   type AppConfig,
+  type CrashReportInfo,
   type LyricDocumentDto,
   type LyricSearchCandidate,
   type PlaybackSnapshot,
@@ -18,6 +19,7 @@ import { TopBar } from './components/TopBar';
 import { QuickControls } from './components/QuickControls';
 import { MediaTransportControls } from './components/MediaTransportControls';
 import { SearchModal } from './components/SearchModal';
+import { CrashReportModal } from './components/CrashReportModal';
 
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
 
@@ -33,21 +35,26 @@ export const App: React.FC = () => {
   const [searchCandidates, setSearchCandidates] = useState<LyricSearchCandidate[]>([]);
   const [searching, setSearching] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [revealCounter, setRevealCounter] = useState(0);
+  const [pendingCrash, setPendingCrash] = useState<CrashReportInfo | null>(null);
 
   const activeSearchReqRef = useRef('');
   const lastSongKeyRef = useRef('');
   const toastTimerRef = useRef<number | null>(null);
+  const readySignaledRef = useRef(false);
 
-  // Global JS runtime error & unhandled promise rejection logger (Section 2.7)
+  // Global JS runtime error & unhandled promise rejection sanitized crash logger (Section 2.7 / Req #6)
   useEffect(() => {
     const onError = (ev: ErrorEvent) => {
-      postToHost('log-error', {
-        message: `[window.error] ${ev.message} @ ${ev.filename}:${ev.lineno}:${ev.colno}`,
+      postToHost('report-frontend-crash', {
+        source: 'window.error',
+        message: `${ev.message} @ ${ev.filename}:${ev.lineno}:${ev.colno}`,
       });
     };
     const onRejection = (ev: PromiseRejectionEvent) => {
-      postToHost('log-error', {
-        message: `[unhandledrejection] ${String(ev.reason)}`,
+      postToHost('report-frontend-crash', {
+        source: 'unhandledrejection',
+        message: String(ev.reason),
       });
     };
     window.addEventListener('error', onError);
@@ -92,6 +99,12 @@ export const App: React.FC = () => {
           break;
         case 'lyrics':
           setRawLyrics(msg.payload || null);
+          break;
+        case 'main-window-revealed':
+          setRevealCounter((n) => n + 1);
+          break;
+        case 'pending-crash-report':
+          setPendingCrash(msg.payload || null);
           break;
         case 'open-search':
           setDragMode(false);
@@ -142,6 +155,40 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [rawLyrics, config.autoRomajiFallback]);
+
+  // v1.5 Requirement #4: Splash Screen Readiness Gate (`lyrics-ready`)
+  // Fires once after SMTC state arrives, FINAL lyrics (not 0-line placeholder or pre-upgrade draft)
+  // are parsed & mounted, fonts are ready, and 2 animation frames have snapped layout cleanly to 50% center.
+  useEffect(() => {
+    if (readySignaledRef.current || !playback) return;
+    const isIdleReady = !playback.hasSession || !playback.title;
+    const sameTrack = !playback.songKey || !lyrics?.songKey || lyrics.songKey === playback.songKey;
+    const isFinalDoc = Boolean(lyrics && lyrics.isFinal !== false);
+    const hasContentOrTerminalMiss = Boolean(
+      lyrics &&
+        (lyrics.lines.length > 0 ||
+          (lyrics.primarySource === 'none' && !(lyrics.statusMessage || '').includes('检索')))
+    );
+    const isTrackReady = Boolean(playback.hasSession && sameTrack && isFinalDoc && hasContentOrTerminalMiss);
+    if (!isIdleReady && !isTrackReady) return;
+
+    let cancelled = false;
+    const fontsReady = document.fonts ? document.fonts.ready : Promise.resolve();
+    fontsReady.then(() => {
+      if (cancelled || readySignaledRef.current) return;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (cancelled || readySignaledRef.current) return;
+          readySignaledRef.current = true;
+          postToHost('lyrics-ready');
+        });
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [playback, lyrics]);
 
   const handleClearSearch = useCallback(() => {
     activeSearchReqRef.current = '';
@@ -276,7 +323,12 @@ export const App: React.FC = () => {
       )}
 
       <ErrorBoundary name="LyricsStage">
-        <LyricsStage config={config} playback={playback} lyrics={lyrics} />
+        <LyricsStage
+          config={config}
+          playback={playback}
+          lyrics={lyrics}
+          revealCounter={revealCounter}
+        />
       </ErrorBoundary>
 
       {!dragMode && (
@@ -308,6 +360,8 @@ export const App: React.FC = () => {
           onClose={() => setSearchOpen(false)}
         />
       </ErrorBoundary>
+
+      <CrashReportModal report={pendingCrash} onDismiss={() => setPendingCrash(null)} />
 
       {toastMsg && <div className="toast-banner liquid-glass-bar">{toastMsg}</div>}
     </div>

@@ -18,8 +18,9 @@ public sealed class LyricsHostForm : Form
     // v1.2/v1.3 (Section 2.1): Smooth slowed-down landing ease-out (540ms, cubic-bezier(0.16, 1, 0.3, 1))
     private const double SlideDurationMs = 540.0;
 
-    // v1.3 (Section 2.1.1): 3-second centered splash screen duration
+    // v1.5 (Section 2.1.1): Minimum 3-second splash + lyrics-ready readiness gate (7-second max cap)
     private const int SplashDurationMs = 3000;
+    private const int SplashMaxWaitMs = 7000;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -33,8 +34,10 @@ public sealed class LyricsHostForm : Form
     private readonly AppleMusicApiService _appleApi;
     private readonly LyricsPipelineService _pipeline;
     private readonly AudioLatencyAutoCalibrator _autoCalibrator;
+    private readonly UpdateService _updateService;
     private readonly TrayIconManager _tray;
     private readonly WebView2 _webView;
+    private readonly TaskCompletionSource<bool> _lyricsReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly System.Windows.Forms.Timer _saveBoundsDebounce;
     private readonly System.Windows.Forms.Timer _slideTimer;
     private readonly System.Diagnostics.Stopwatch _slideWatch = new();
@@ -57,6 +60,7 @@ public sealed class LyricsHostForm : Form
     private bool _cleanedUp;
     private LyricDocumentDto? _currentLyrics;
     private string _resolvingSongKey = string.Empty;
+    private volatile bool _isResolving;
     private CancellationTokenSource? _lyricsCts;
     private CancellationTokenSource? _searchCts;
     private Icon? _formIcon;
@@ -67,7 +71,8 @@ public sealed class LyricsHostForm : Form
         AppleMusicCacheService cacheService,
         AppleMusicApiService appleApi,
         LyricsPipelineService pipeline,
-        AudioLatencyAutoCalibrator autoCalibrator)
+        AudioLatencyAutoCalibrator autoCalibrator,
+        UpdateService updateService)
     {
         _configStore = configStore;
         _smtc = smtc;
@@ -75,6 +80,7 @@ public sealed class LyricsHostForm : Form
         _appleApi = appleApi;
         _pipeline = pipeline;
         _autoCalibrator = autoCalibrator;
+        _updateService = updateService;
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -120,6 +126,7 @@ public sealed class LyricsHostForm : Form
 
         _autoCalibrator.StatusChanged += status => PostToAllFrontends("auto-calibration", status);
         _autoCalibrator.TrackOffsetCalibrated += OnTrackOffsetAutoCalibrated;
+        _updateService.StateChanged += state => PostToAllFrontends("update-state", state);
 
         Load += OnFormLoad;
         Shown += OnFormShown;
@@ -183,11 +190,11 @@ public sealed class LyricsHostForm : Form
             _splashForm?.SetStatus("正在连接 Apple Music 媒体会话…");
             await smtcTask;
 
-            // Pre-fetch current track lyrics during the 3-second splash window
+            // Pre-fetch current track lyrics during the splash readiness gate
             var initialSnap = _smtc.LastSnapshot;
             if (initialSnap.HasSession && !string.IsNullOrWhiteSpace(initialSnap.Title))
             {
-                _splashForm?.SetStatus($"正在预加载歌词：{initialSnap.Title}");
+                _splashForm?.SetStatus($"正在同步播放进度与歌词：{initialSnap.Title}");
                 TriggerLyricsResolution(initialSnap, forceRefresh: false);
             }
             else
@@ -195,11 +202,13 @@ public sealed class LyricsHostForm : Form
                 _splashForm?.SetStatus("启动就绪");
             }
 
-            int remainingMs = SplashDurationMs - (int)splashWatch.ElapsedMilliseconds;
-            if (remainingMs > 0)
-            {
-                await Task.Delay(remainingMs);
-            }
+            // v1.5 Readiness Gate (Section 2.1.1):
+            // Show splash for at least 3s AND wait for frontend `lyrics-ready` (capped at 7s max)
+            int minRemain = Math.Max(0, SplashDurationMs - (int)splashWatch.ElapsedMilliseconds);
+            int maxRemain = Math.Max(minRemain, SplashMaxWaitMs - (int)splashWatch.ElapsedMilliseconds);
+            var minDelayTask = minRemain > 0 ? Task.Delay(minRemain) : Task.CompletedTask;
+            var readyOrCapTask = Task.WhenAny(_lyricsReadyTcs.Task, Task.Delay(maxRemain));
+            await Task.WhenAll(minDelayTask, readyOrCapTask);
 
             if (IsDisposed || _cleanedUp) return;
 
@@ -215,10 +224,76 @@ public sealed class LyricsHostForm : Form
 
             if (!IsDisposed && !_cleanedUp)
             {
+                var revealSnap = await _smtc.ForceRefreshAsync();
                 Opacity = 1.0;
                 ApplyBackdropAndCorners();
                 Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
                 Win32Interop.SetClickThrough(Handle, _configStore.Current.ClickThrough);
+
+                // Sync freshest SMTC timestamp + resolved lyrics right at reveal, then force frontend re-measure & 50% snap
+                PostToAllFrontends("playback", revealSnap);
+                if (_currentLyrics is { Lines.Count: > 0 }
+                    && revealSnap.HasSession
+                    && (string.IsNullOrWhiteSpace(revealSnap.SongKey)
+                        || string.Equals(_currentLyrics.SongKey, revealSnap.SongKey, StringComparison.OrdinalIgnoreCase)))
+                {
+                    PostToFrontend("lyrics", _currentLyrics);
+                }
+                else if (revealSnap.HasSession && !string.IsNullOrWhiteSpace(revealSnap.Title)
+                    && (!_isResolving || !string.Equals(_resolvingSongKey, revealSnap.SongKey, StringComparison.OrdinalIgnoreCase)))
+                {
+                    TriggerLyricsResolution(revealSnap, forceRefresh: false);
+                }
+                PostToFrontend("main-window-revealed", new { revealedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+
+                // v1.5 Post-reveal silent SMTC self-calibration at 400ms & 1200ms (prevents cold-start blur/drift)
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(400);
+                        if (!IsDisposed && !_cleanedUp)
+                        {
+                            var s1 = await _smtc.ForceRefreshAsync();
+                            PostToAllFrontends("playback", s1);
+                        }
+                        await Task.Delay(800);
+                        if (!IsDisposed && !_cleanedUp)
+                        {
+                            var s2 = await _smtc.ForceRefreshAsync();
+                            PostToAllFrontends("playback", s2);
+                        }
+                    }
+                    catch { }
+                });
+
+                // v1.5 Check if previous session ended with a backend crash report
+                var pendingCrash = AppLogger.TryReadPendingCrashReport();
+                if (pendingCrash is not null)
+                {
+                    PostToAllFrontends("pending-crash-report", pendingCrash);
+                }
+
+                // v1.5 Silent auto-update check ~4.5s after entering main view (never blocks startup)
+                if (_configStore.Current.AutoCheckUpdates)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(4500);
+                            if (!IsDisposed && !_cleanedUp && _configStore.Current.AutoCheckUpdates)
+                            {
+                                var res = await _updateService.CheckForUpdatesAsync(silent: true, CancellationToken.None);
+                                if (res.Status == "available" && !string.IsNullOrWhiteSpace(res.LatestVersion))
+                                {
+                                    PostToAllFrontends("toast", new { message = $"发现新版本 v{res.LatestVersion}，可在设置 → 关于中一键更新" });
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
             }
         }
         catch (Exception ex)
@@ -453,6 +528,22 @@ public sealed class LyricsHostForm : Form
                 payload = new { cacheBytes = _pipeline.GetTotalCacheBytes(), backupCount = _configStore.GetBackupCount() }
             }, JsonOpts));
             _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "auto-calibration", payload = _autoCalibrator.LastStatus }, JsonOpts));
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new
+            {
+                type = "app-meta",
+                payload = new
+                {
+                    version = AppLogger.AppVersion,
+                    repoUrl = UpdateService.RepoUrl,
+                    logsDir = AppLogger.LogsDirectory
+                }
+            }, JsonOpts));
+            _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "update-state", payload = _updateService.LastResult }, JsonOpts));
+            var pendingCrash = AppLogger.TryReadPendingCrashReport();
+            if (pendingCrash is not null)
+            {
+                _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "pending-crash-report", payload = pendingCrash }, JsonOpts));
+            }
         }
         catch { }
     }
@@ -541,12 +632,34 @@ public sealed class LyricsHostForm : Form
                     PushConfigToFrontend();
                     PushCacheStatsToFrontend();
                     PostToAllFrontends("auto-calibration", _autoCalibrator.LastStatus);
+                    PostToAllFrontends("app-meta", new
+                    {
+                        version = AppLogger.AppVersion,
+                        repoUrl = UpdateService.RepoUrl,
+                        logsDir = AppLogger.LogsDirectory
+                    });
+                    PostToAllFrontends("update-state", _updateService.LastResult);
                     var snap = await _smtc.ForceRefreshAsync();
                     PostToAllFrontends("playback", snap);
-                    if (_currentLyrics is not null && snap.HasSession)
+                    if (_currentLyrics is not null
+                        && snap.HasSession
+                        && string.Equals(_currentLyrics.SongKey, snap.SongKey, StringComparison.OrdinalIgnoreCase)
+                        && (_currentLyrics.Lines.Count > 0 || (_isResolving && string.Equals(_resolvingSongKey, snap.SongKey, StringComparison.OrdinalIgnoreCase))))
+                    {
                         PostToFrontend("lyrics", _currentLyrics);
+                    }
                     else if (snap.HasSession && !string.IsNullOrWhiteSpace(snap.Title))
+                    {
                         TriggerLyricsResolution(snap, forceRefresh: false);
+                    }
+                    if (_splashFinished)
+                    {
+                        PostToFrontend("main-window-revealed", new { revealedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+                    }
+                    break;
+
+                case "lyrics-ready":
+                    _lyricsReadyTcs.TrySetResult(true);
                     break;
 
                 case "open-settings":
@@ -659,6 +772,7 @@ public sealed class LyricsHostForm : Form
                 case "refresh-lyrics":
                     if (_smtc.LastSnapshot.HasSession)
                     {
+                        _pipeline.ClearManualOverride(_smtc.LastSnapshot.SongKey);
                         _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
                         TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
                     }
@@ -841,11 +955,84 @@ public sealed class LyricsHostForm : Form
                     catch { }
                     break;
 
+                case "open-external-url":
+                    if (payload.ValueKind == JsonValueKind.Object
+                        && payload.TryGetProperty("url", out var urlEl)
+                        && urlEl.GetString() is string rawUrl
+                        && (rawUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                            || rawUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                            || rawUrl.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = rawUrl,
+                                UseShellExecute = true
+                            });
+                        }
+                        catch { }
+                    }
+                    break;
+
+                case "check-updates":
+                    _ = Task.Run(async () =>
+                    {
+                        var res = await _updateService.CheckForUpdatesAsync(silent: false, CancellationToken.None);
+                        if (res.Status == "up-to-date")
+                            PostToAllFrontends("toast", new { message = res.Message });
+                    });
+                    break;
+
+                case "install-update":
+                    _ = Task.Run(async () =>
+                    {
+                        bool launched = await _updateService.DownloadAndInstallAsync(CancellationToken.None);
+                        if (launched && !IsDisposed && !_cleanedUp)
+                        {
+                            try { BeginInvoke(ExitApplication); } catch { }
+                        }
+                    });
+                    break;
+
+                case "open-logs-folder":
+                    {
+                        string? fileName = payload.ValueKind == JsonValueKind.Object
+                            && payload.TryGetProperty("fileName", out var fnEl)
+                            ? fnEl.GetString()
+                            : null;
+                        AppLogger.OpenLogsFolderAndSelect(fileName);
+                    }
+                    break;
+
+                case "dismiss-crash-report":
+                    AppLogger.ClearPendingCrashReport();
+                    PostToAllFrontends("pending-crash-report", null);
+                    break;
+
+                case "report-frontend-crash":
+                    if (payload.ValueKind == JsonValueKind.Object)
+                    {
+                        string src = payload.TryGetProperty("source", out var sEl) ? sEl.GetString() ?? "Frontend" : "Frontend";
+                        string msg = payload.TryGetProperty("message", out var mEl) ? mEl.GetString() ?? "" : "";
+                        string stateSummary = $"Layout={_configStore.Current.LayoutMode}, Backdrop={_configStore.Current.BackdropStyle}, Anim={_configStore.Current.AnimationMode}, FPS={_configStore.Current.FrameRateMode}, Song={_smtc.LastSnapshot.SongKey}";
+                        var report = AppLogger.LogCrash(src, msg, markPendingNotice: false, runtimeStateSummary: stateSummary);
+                        if (report is not null)
+                        {
+                            PostToAllFrontends("crash-report-saved", report);
+                        }
+                    }
+                    break;
+
                 case "log-error":
                     if (payload.ValueKind == JsonValueKind.Object)
                     {
                         string msg = payload.TryGetProperty("message", out var mEl) ? mEl.GetString() ?? "" : "";
-                        AppLogger.LogCrash("Frontend", msg);
+                        var report = AppLogger.LogCrash("Frontend", msg, markPendingNotice: false);
+                        if (report is not null)
+                        {
+                            PostToAllFrontends("crash-report-saved", report);
+                        }
                     }
                     break;
 
@@ -1038,6 +1225,8 @@ public sealed class LyricsHostForm : Form
             cfg.AnimationMode = ams;
         if (patch.TryGetProperty("frameRateMode", out var frm) && frm.TryGetInt32(out var frmv) && (frmv == 60 || frmv == 120))
             cfg.FrameRateMode = frmv;
+        if (patch.TryGetProperty("autoCheckUpdates", out var acu) && acu.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            cfg.AutoCheckUpdates = acu.GetBoolean();
         if (patch.TryGetProperty("textShadowIntensity", out var tsi) && tsi.TryGetDouble(out var tsiv))
             cfg.TextShadowIntensity = Math.Clamp(tsiv, 0.0, 1.5);
         if (patch.TryGetProperty("fontSize", out var fs) && fs.TryGetInt32(out var fsv))
@@ -1111,6 +1300,7 @@ public sealed class LyricsHostForm : Form
         if (!snapshot.HasSession)
         {
             try { _lyricsCts?.Cancel(); } catch { }
+            _isResolving = false;
             _resolvingSongKey = string.Empty;
             _autoCalibrator.StopSession();
             _currentLyrics = null;
@@ -1123,6 +1313,17 @@ public sealed class LyricsHostForm : Form
             && _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var v) ? v : 0;
         _autoCalibrator.UpdatePlaybackState(snapshot, _configStore.Current.GlobalOffsetMs, songOff);
         PostToAllFrontends("playback", snapshot);
+
+        // Self-heal: if snapshot carries a valid track that still has no matching lyrics & isn't resolving,
+        // automatically trigger lyrics resolution without requiring the user to press Refresh.
+        if (!string.IsNullOrWhiteSpace(snapshot.Title)
+            && !string.IsNullOrWhiteSpace(snapshot.SongKey)
+            && (_currentLyrics is null
+                || !string.Equals(_currentLyrics.SongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase))
+            && (!_isResolving || !string.Equals(_resolvingSongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase)))
+        {
+            TriggerLyricsResolution(snapshot, forceRefresh: false);
+        }
     }
 
     private void OnSmtcTrackChanged(PlaybackSnapshot snapshot)
@@ -1137,6 +1338,7 @@ public sealed class LyricsHostForm : Form
         {
             SongKey = snapshot.SongKey,
             PrimarySource = "none",
+            IsFinal = false,
             StatusMessage = "正在并发检索歌词与译文…"
         };
         PostToAllFrontends("playback", snapshot);
@@ -1168,17 +1370,19 @@ public sealed class LyricsHostForm : Form
     private void TriggerLyricsResolution(PlaybackSnapshot snapshot, bool forceRefresh)
     {
         if (!forceRefresh
+            && _isResolving
             && !string.IsNullOrWhiteSpace(snapshot.SongKey)
-            && string.Equals(_resolvingSongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase)
-            && _lyricsCts is { IsCancellationRequested: false })
+            && string.Equals(_resolvingSongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
 
         _resolvingSongKey = snapshot.SongKey;
+        _isResolving = true;
         try { _lyricsCts?.Cancel(); } catch { }
-        _lyricsCts = new CancellationTokenSource();
-        var ct = _lyricsCts.Token;
+        var localCts = new CancellationTokenSource();
+        _lyricsCts = localCts;
+        var ct = localCts.Token;
 
         _ = Task.Run(async () =>
         {
@@ -1219,6 +1423,13 @@ public sealed class LyricsHostForm : Form
             catch (Exception ex)
             {
                 AppLogger.Log($"TriggerLyricsResolution error: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(_lyricsCts, localCts))
+                {
+                    _isResolving = false;
+                }
             }
         }, ct);
     }

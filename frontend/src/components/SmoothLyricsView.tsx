@@ -7,6 +7,7 @@ interface SmoothLyricsViewProps {
   alignMode: 'auto' | 'fixed';
   playback: PlaybackSnapshot | null;
   lyrics: LyricDocumentDto | null;
+  revealCounter?: number;
 }
 
 interface SmoothState {
@@ -27,6 +28,7 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
   alignMode,
   playback,
   lyrics,
+  revealCounter = 0,
 }) => {
   const lines = useMemo(
     () => (lyrics?.lines || []).filter((l) => l.original && l.original.trim().length > 0),
@@ -89,7 +91,9 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
             ? active[0]
             : lastStartedMain >= 0
               ? lastStartedMain
-              : lastStartedAny;
+              : lastStartedAny >= 0
+                ? lastStartedAny
+                : 0; // Intro: anchor clearly on line 1 (index 0)
 
       const pastBefore = active.length > 0 ? active[0] : Math.max(0, lastStartedAny + 1);
       return { activeSet: active, anchorIndex: anchor, pastBeforeIndex: pastBefore };
@@ -138,12 +142,12 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
       container.scrollTo({ top: targetTop, behavior });
     };
 
-    scrollToCenteredAnchor('smooth');
+    scrollToCenteredAnchor(revealCounter > 0 ? 'auto' : 'smooth');
 
     const ro = new ResizeObserver(() => scrollToCenteredAnchor('auto'));
     ro.observe(container);
     return () => ro.disconnect();
-  }, [state.anchorIndex, lines]);
+  }, [state.anchorIndex, lines, revealCounter]);
 
   if (lines.length === 0) {
     return null;

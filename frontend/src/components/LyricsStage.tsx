@@ -13,6 +13,7 @@ interface LyricsStageProps {
   config: AppConfig;
   playback: PlaybackSnapshot | null;
   lyrics: LyricDocumentDto | null;
+  revealCounter?: number;
 }
 
 interface InternalAmllWord {
@@ -185,22 +186,24 @@ function driveLineWordsSweep(
     };
   }
   const words = lineEl.splittedWords;
-  if (!words || words.length === 0) {
-    return {
-      isSinging: false,
-      isOwnWindow: false,
-      isBgVisibleWindow: false,
-      firstStart: Infinity,
-      lastEnd: -Infinity,
-    };
-  }
+  const hasSplittedWords = Boolean(words && words.length > 0);
 
   let firstStart = Infinity;
   let lastEnd = -Infinity;
-  for (let i = 0; i < words.length; i++) {
-    if (words[i].startTime < firstStart) firstStart = words[i].startTime;
-    if (words[i].endTime > lastEnd) lastEnd = words[i].endTime;
+  if (hasSplittedWords) {
+    for (let i = 0; i < words.length; i++) {
+      if (words[i].startTime < firstStart) firstStart = words[i].startTime;
+      if (words[i].endTime > lastEnd) lastEnd = words[i].endTime;
+    }
+  } else if (lineEl.lyricLine) {
+    const ls = lineEl.lyricLine.startTime;
+    const le = lineEl.lyricLine.endTime;
+    if (Number.isFinite(ls)) {
+      firstStart = ls;
+      lastEnd = Number.isFinite(le) && le > ls ? le : ls + 4000;
+    }
   }
+
   if (!Number.isFinite(firstStart) || !Number.isFinite(lastEnd)) {
     return {
       isSinging: false,
@@ -226,6 +229,30 @@ function driveLineWordsSweep(
     if (bgWrapper) {
       bgWrapper.classList.toggle('v14-bg-visible', isBgVisibleWindow);
     }
+  }
+
+  // Non-dynamic (line-by-line) mode: AMLL sets plain textContent on children[0] with splittedWords = [].
+  // Drive crisp white active highlight, subtle glow halo, and clean inactive dimming directly!
+  if (!hasSplittedWords) {
+    const mainTextEl = lineEl.element.children[0] as HTMLElement | undefined;
+    const litAlpha = isBgLine ? 0.86 : 0.98;
+    const inactiveAlpha = isBgLine ? 0.37 : 0.52;
+    const targetGlow = isSinging ? (isBgLine ? '0.10' : '0.14') : '0';
+    if (lineEl.element.dataset.v14LineGlow !== targetGlow) {
+      lineEl.element.dataset.v14LineGlow = targetGlow;
+      lineEl.element.style.setProperty('--v14-glow-alpha', targetGlow);
+    }
+    if (mainTextEl) {
+      const stateKey = isSinging ? `nd-on:${litAlpha}` : `nd-off:${inactiveAlpha}`;
+      if (mainTextEl.dataset.v14NdState !== stateKey) {
+        mainTextEl.dataset.v14NdState = stateKey;
+        mainTextEl.style.opacity = '1';
+        mainTextEl.style.color = isSinging
+          ? `rgba(255, 255, 255, ${litAlpha})`
+          : `rgba(255, 255, 255, ${inactiveAlpha})`;
+      }
+    }
+    return { isSinging, isOwnWindow, isBgVisibleWindow, firstStart, lastEnd };
   }
 
   if (!isSinging) {
@@ -388,18 +415,23 @@ function driveLineWordsSweep(
 }
 
 /**
- * v1.4 Depth-of-Field Blur Driver (Section 2.3.1, Fig 12):
+ * v1.5 Depth-of-Field Blur Driver (Section 2.3.1, Fig 12 & Requirement #4):
  *   - All concurrently active main + x-bg groups stay at `blur(0px)` & `opacity: 1` (razor sharp).
- *   - Inactive lines receive stepped Gaussian blur by line distance from the active group range:
+ *   - Requirement #4: NEVER blur the whole screen during intro, inter-line gap, or cold start!
+ *     When no exact singing window is active:
+ *       * Intro (before first line): anchor clear focus (`blur(0px)`, `opacity: 1`) on line 0 (unsung grey).
+ *       * Gap between lines: anchor clear focus on upcoming line (if within 1500ms) or just-sung `lastStartedIdx`.
+ *   - Inactive lines receive stepped Gaussian blur by line distance from the focused/active group range:
  *       ±1 line : blur(1.9px), opacity 0.80
  *       ±2 lines: blur(3.6px), opacity 0.62
  *       ±3+     : blur(4.7px), opacity 0.46
- *   - Smoothly transitions over 520ms cubic-bezier(0.22, 1, 0.36, 1) and clears on hover/scroll.
  */
 function applyDepthOfField(
   groups: InternalAmllGroup[],
   groupActiveFlags: boolean[],
   lastStartedIdx: number,
+  nextUpcomingIdx: number,
+  nextUpcomingGapMs: number,
   enableBlurDepth: boolean
 ): void {
   let minActive = Infinity;
@@ -411,26 +443,34 @@ function applyDepthOfField(
     }
   }
 
-  if (maxActive < 0) {
-    const fallback = lastStartedIdx >= 0 ? lastStartedIdx : 0;
-    minActive = fallback;
-    maxActive = fallback;
+  // Requirement #4: guarantee a clear focal line during intro / interlude / cold start (NEVER all-blurred!)
+  let focalOverrideIdx = -1;
+  if (maxActive < 0 && groups.length > 0) {
+    if (lastStartedIdx < 0) {
+      focalOverrideIdx = 0; // Intro: clearly anchor on line 1 (index 0)
+    } else if (nextUpcomingIdx >= 0 && nextUpcomingGapMs >= 0 && nextUpcomingGapMs <= 1500) {
+      focalOverrideIdx = nextUpcomingIdx;
+    } else {
+      focalOverrideIdx = lastStartedIdx;
+    }
+    minActive = focalOverrideIdx;
+    maxActive = focalOverrideIdx;
   }
 
   for (let i = 0; i < groups.length; i++) {
     const grp = groups[i];
     if (!grp.element || !grp.element.isConnected) continue;
 
-    const isActive = groupActiveFlags[i];
+    const isClearFocus = groupActiveFlags[i] || i === focalOverrideIdx;
     let dist = 0;
-    if (!isActive) {
+    if (!isClearFocus) {
       if (i < minActive) dist = minActive - i;
       else if (i > maxActive) dist = i - maxActive;
     }
 
     let blurPx = 0;
     let opacityVal = 1;
-    if (!isActive) {
+    if (!isClearFocus) {
       if (dist === 1) {
         blurPx = enableBlurDepth ? 1.9 : 0;
         opacityVal = 0.80;
@@ -443,17 +483,22 @@ function applyDepthOfField(
       }
     }
 
-    const dofKey = `${blurPx}:${opacityVal}:${isActive ? 1 : 0}`;
+    const dofKey = `${blurPx}:${opacityVal}:${isClearFocus ? 1 : 0}`;
     if (grp.element.dataset.v14Dof !== dofKey) {
       grp.element.dataset.v14Dof = dofKey;
-      grp.element.classList.toggle('v14-group-active', isActive);
+      grp.element.classList.toggle('v14-group-active', isClearFocus);
       grp.element.style.setProperty('--v14-dof-blur', `${blurPx}px`);
       grp.element.style.setProperty('--v14-dof-opacity', String(opacityVal));
     }
   }
 }
 
-export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyrics }) => {
+export const LyricsStage: React.FC<LyricsStageProps> = ({
+  config,
+  playback,
+  lyrics,
+  revealCounter = 0,
+}) => {
   const isFluid = config.animationMode !== 'smooth';
   const effectiveAlign = resolveEffectiveAlign(config);
   const alignMode = config.textAlign === 'auto' ? 'auto' : 'fixed';
@@ -503,12 +548,31 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
 
     const groupActiveFlags = new Array<boolean>(groups.length);
     let lastStartedIdx = -1;
+    let nextUpcomingIdx = -1;
+    let nextUpcomingGapMs = Infinity;
 
     const isHighRefresh = frameRateModeRef.current === 120;
     for (let i = 0; i < groups.length; i++) {
       const grp = groups[i];
+      const fallbackStart = grp.mainLine?.lyricLine?.startTime;
+      const fallbackEnd = grp.mainLine?.lyricLine?.endTime;
+
       if (!grp.element || !grp.element.isConnected) {
-        groupActiveFlags[i] = false;
+        const offScreenActive =
+          grp.isActive ||
+          (Number.isFinite(fallbackStart) &&
+            Number.isFinite(fallbackEnd) &&
+            currentMs >= (fallbackStart as number) - 60 &&
+            currentMs <= (fallbackEnd as number) + 280);
+        groupActiveFlags[i] = offScreenActive;
+        if (Number.isFinite(fallbackStart)) {
+          if ((fallbackStart as number) <= currentMs) {
+            lastStartedIdx = i;
+          } else if (nextUpcomingIdx < 0) {
+            nextUpcomingIdx = i;
+            nextUpcomingGapMs = (fallbackStart as number) - currentMs;
+          }
+        }
         continue;
       }
 
@@ -528,12 +592,28 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
         mainRes.isSinging || bgRes.isSinging || mainRes.isOwnWindow || bgRes.isOwnWindow;
       groupActiveFlags[i] = groupSinging;
 
-      if (mainRes.firstStart <= currentMs) {
+      const resolvedStart = Number.isFinite(mainRes.firstStart)
+        ? mainRes.firstStart
+        : Number.isFinite(fallbackStart)
+          ? (fallbackStart as number)
+          : Infinity;
+
+      if (resolvedStart <= currentMs) {
         lastStartedIdx = i;
+      } else if (nextUpcomingIdx < 0 && Number.isFinite(resolvedStart)) {
+        nextUpcomingIdx = i;
+        nextUpcomingGapMs = resolvedStart - currentMs;
       }
     }
 
-    applyDepthOfField(groups, groupActiveFlags, lastStartedIdx, enableBlurRef.current);
+    applyDepthOfField(
+      groups,
+      groupActiveFlags,
+      lastStartedIdx,
+      nextUpcomingIdx,
+      nextUpcomingGapMs,
+      enableBlurRef.current
+    );
   }, []);
 
   useEffect(() => {
@@ -752,17 +832,33 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
       });
   }, [lyrics, config.showRomaji, config.showTranslation]);
 
+  const amllLinesRef = useRef<LyricLine[]>([]);
+  amllLinesRef.current = amllLines;
+
+  const getLiveEffectiveMs = useCallback((): number => {
+    const clk = clockRef.current;
+    let baseMs = clk.displayPosMs;
+    if (clk.isPlaying && clk.targetAnchorPerfMs > 0) {
+      const liveNow = clk.targetP0Ms + Math.max(0, performance.now() - clk.targetAnchorPerfMs);
+      baseMs = clk.durationMs > 0 ? Math.min(clk.durationMs, liveNow) : liveNow;
+      clk.displayPosMs = baseMs;
+    }
+    return Math.max(0, Math.round(baseMs + clk.offsetMs));
+  }, []);
+
   useEffect(() => {
     if (!isFluid) return;
     const player = playerRef.current;
     if (!player) return;
 
     const clk = clockRef.current;
-    const initialTime = Math.max(0, Math.round(clk.displayPosMs + clk.offsetMs));
+    const initialTime = getLiveEffectiveMs();
 
     try {
       disableAmllEmphasize(player);
       player.setLyricLines(amllLines, initialTime);
+      player.calcLayout(LayoutReason.Resize);
+      player.setCurrentTime(initialTime, true);
       clk.lastPushedMs = initialTime;
       clk.pendingSeek = false;
       if (clk.isPlaying) player.resume();
@@ -772,7 +868,78 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     } catch (err) {
       console.error('[LyricsStage] setLyricLines failed:', err);
     }
-  }, [amllLines, isFluid, driveAllGroups]);
+
+    // Follow up on next animation frame after ResizeObserver & DOM virtualization settle
+    // so both cold-start and mid-session track switches immediately land on a sharp centered focal line.
+    let rafId = requestAnimationFrame(() => {
+      const p = playerRef.current;
+      if (!p) return;
+      try {
+        const ms = getLiveEffectiveMs();
+        p.calcLayout(LayoutReason.Resize);
+        p.setCurrentTime(ms, true);
+        clockRef.current.lastPushedMs = ms;
+        clockRef.current.pendingSeek = false;
+        p.update(0);
+        driveAllGroups(p, ms);
+      } catch {
+        // Ignore transient follow-up error
+      }
+    });
+
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [amllLines, isFluid, driveAllGroups, getLiveEffectiveMs]);
+
+  // v1.5 Requirement #4: Re-measure real non-zero clientHeight & rebuild lyric metrics cleanly
+  // after main window reveals from Splash Screen (equivalent to a clean fresh render on first frame!).
+  useEffect(() => {
+    if (!isFluid || revealCounter <= 0) return;
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+
+    const snap = (rebuildLines: boolean) => {
+      if (cancelled) return;
+      const player = playerRef.current;
+      if (!player) return;
+      try {
+        const clk = clockRef.current;
+        const ms = getLiveEffectiveMs();
+        const currentLines = amllLinesRef.current;
+        if (rebuildLines && currentLines.length > 0) {
+          disableAmllEmphasize(player);
+          player.setLyricLines(currentLines, ms);
+        }
+        player.calcLayout(LayoutReason.Resize);
+        player.setCurrentTime(ms, true);
+        clk.lastPushedMs = ms;
+        clk.pendingSeek = false;
+        if (clk.isPlaying) player.resume();
+        else player.pause();
+        player.update(0);
+        driveAllGroups(player, ms);
+      } catch {
+        // Ignore transient snap failure
+      }
+    };
+
+    const fontsReady = document.fonts ? document.fonts.ready : Promise.resolve();
+    fontsReady.then(() => {
+      if (cancelled) return;
+      raf1 = requestAnimationFrame(() => {
+        snap(true);
+        raf2 = requestAnimationFrame(() => snap(false));
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [revealCounter, isFluid, driveAllGroups, getLiveEffectiveMs]);
 
   const hasLyrics = amllLines.length > 0;
 
@@ -800,6 +967,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
           alignMode={alignMode}
           playback={playback}
           lyrics={lyrics}
+          revealCounter={revealCounter}
         />
       )}
 

@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Palette,
   SlidersHorizontal,
   KeyRound,
   Wrench,
+  Info,
   Minus,
   Square,
   Copy,
@@ -12,13 +13,17 @@ import {
 import {
   DEFAULT_CONFIG,
   type AppConfig,
+  type AppMetaInfo,
   type AutoCalibrationStatus,
   type CacheStats,
+  type CrashReportInfo,
   type PlaybackSnapshot,
+  type UpdateStateInfo,
 } from './types';
 import { postToHost, subscribeHostMessages } from './bridge';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SettingsPanel, type SettingsCategory } from './components/SettingsPanel';
+import { CrashReportModal } from './components/CrashReportModal';
 
 const NAV_TABS: {
   id: SettingsCategory;
@@ -29,12 +34,26 @@ const NAV_TABS: {
   { id: 'lyrics', label: '歌词与延迟', icon: <SlidersHorizontal size={13} /> },
   { id: 'sources', label: '授权与音源', icon: <KeyRound size={13} /> },
   { id: 'maintenance', label: '维护', icon: <Wrench size={13} /> },
+  { id: 'about', label: '关于', icon: <Info size={13} /> },
 ];
 
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
 
+const DEFAULT_META: AppMetaInfo = {
+  version: '1.5.0',
+  repoUrl: 'https://github.com/SANAE518/apple-music-desktop-lyrics',
+  logsDir: '',
+};
+
+const DEFAULT_UPDATE_STATE: UpdateStateInfo = {
+  status: 'idle',
+  currentVersion: '1.5.0',
+  progressPercent: 0,
+  message: '当前版本 v1.5.0',
+};
+
 /**
- * v1.3 Standalone Desktop Settings Window Root (Chrome-style unified embedded titlebar):
+ * v1.5 Standalone Desktop Settings Window Root (Chrome-style unified 44px embedded titlebar):
  * Mounted when loaded with `?view=settings` inside `SettingsWindowForm.cs`.
  * Real-time bi-directional sync with the main lyrics overlay via the shared host bridge.
  */
@@ -44,9 +63,18 @@ export const SettingsWindowApp: React.FC = () => {
   const [playback, setPlayback] = useState<PlaybackSnapshot | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ cacheBytes: 0, backupCount: 0 });
   const [autoCalStatus, setAutoCalStatus] = useState<AutoCalibrationStatus | null>(null);
+  const [appMeta, setAppMeta] = useState<AppMetaInfo>(DEFAULT_META);
+  const [updateState, setUpdateState] = useState<UpdateStateInfo>(DEFAULT_UPDATE_STATE);
+  const [pendingCrash, setPendingCrash] = useState<CrashReportInfo | null>(null);
   const [maximized, setMaximized] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMsg(message);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600);
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeHostMessages((msg) => {
@@ -63,15 +91,20 @@ export const SettingsWindowApp: React.FC = () => {
         case 'auto-calibration':
           setAutoCalStatus(msg.payload || null);
           break;
+        case 'app-meta':
+          if (msg.payload) setAppMeta(msg.payload);
+          break;
+        case 'update-state':
+          if (msg.payload) setUpdateState(msg.payload);
+          break;
+        case 'pending-crash-report':
+          setPendingCrash(msg.payload || null);
+          break;
         case 'settings-window-state':
           setMaximized(Boolean(msg.payload?.maximized));
           break;
         case 'toast':
-          if (msg.payload?.message) {
-            setToastMsg(msg.payload.message);
-            if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-            toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2800);
-          }
+          if (msg.payload?.message) showToast(msg.payload.message);
           break;
       }
     });
@@ -81,7 +114,7 @@ export const SettingsWindowApp: React.FC = () => {
       unsub();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [showToast]);
 
   const accentColor =
     config.useSystemAccent && config.systemAccentHex ? config.systemAccentHex : '#fa243c';
@@ -91,7 +124,7 @@ export const SettingsWindowApp: React.FC = () => {
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // Ignore if pointer capture unavailable
+      // Ignore
     }
     postToHost('settings-window-drag-begin');
   };
@@ -159,6 +192,9 @@ export const SettingsWindowApp: React.FC = () => {
                 >
                   {tab.icon}
                   <span>{tab.label}</span>
+                  {tab.id === 'about' && updateState.status === 'available' && (
+                    <span className="tab-update-dot" aria-label="有新版本" />
+                  )}
                 </button>
               );
             })}
@@ -231,8 +267,13 @@ export const SettingsWindowApp: React.FC = () => {
           playback={playback}
           cacheStats={cacheStats}
           autoCalStatus={autoCalStatus}
+          appMeta={appMeta}
+          updateState={updateState}
+          onNotify={showToast}
         />
       </ErrorBoundary>
+
+      <CrashReportModal report={pendingCrash} onDismiss={() => setPendingCrash(null)} />
 
       {toastMsg && <div className="toast-banner settings-toast">{toastMsg}</div>}
     </div>

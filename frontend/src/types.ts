@@ -35,6 +35,7 @@ export interface AppConfig {
   fontSize: number;
   animationMode: AnimationMode;
   frameRateMode: FrameRateMode;
+  autoCheckUpdates?: boolean;
   enableBlurDepth: boolean;
   enableSpring: boolean;
   enableScale: boolean;
@@ -57,6 +58,32 @@ export interface CacheStats {
 
 export interface SettingsWindowState {
   maximized: boolean;
+}
+
+export interface AppMetaInfo {
+  version: string;
+  repoUrl: string;
+  logsDir: string;
+}
+
+export interface UpdateStateInfo {
+  status: 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'installing' | 'error';
+  currentVersion: string;
+  latestVersion?: string | null;
+  releaseNotes?: string | null;
+  publishedAt?: string | null;
+  downloadUrl?: string | null;
+  sha256?: string | null;
+  releasePageUrl?: string | null;
+  progressPercent: number;
+  message: string;
+}
+
+export interface CrashReportInfo {
+  fileName: string;
+  fullPath: string;
+  timestamp?: string;
+  source?: string;
 }
 
 export interface AutoCalibrationStatus {
@@ -127,6 +154,8 @@ export interface LyricDocumentDto {
   needsRomajiFallback: boolean;
   lines: LyricLineDto[];
   statusMessage: string;
+  cacheVersion?: number;
+  isFinal?: boolean;
 }
 
 export interface LyricSearchCandidate {
@@ -173,6 +202,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   fontSize: 26,
   animationMode: 'fluid',
   frameRateMode: 60,
+  autoCheckUpdates: true,
   enableBlurDepth: true,
   enableSpring: true,
   enableScale: true,

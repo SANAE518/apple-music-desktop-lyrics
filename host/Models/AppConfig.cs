@@ -60,6 +60,9 @@ public sealed class AppConfig
     // Target render frame rate mode: 60 (power-saving) | 120 (high-refresh-rate)
     public int FrameRateMode { get; set; } = 60;
 
+    // v1.5: Silent update check ~4.5s after entering main view (default enabled)
+    public bool AutoCheckUpdates { get; set; } = true;
+
     public bool EnableBlurDepth { get; set; } = true;
     public bool EnableSpring { get; set; } = true;
     public bool EnableScale { get; set; } = true;

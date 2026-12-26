@@ -19,6 +19,9 @@ namespace AppleMusicLyrics.Services;
 /// </summary>
 public sealed class LyricsPipelineService
 {
+    private const int CurrentCacheVersion = 2;
+    private const long UpgradeRetryWindowMs = 24L * 60 * 60 * 1000;
+
     private static readonly JsonSerializerOptions CacheJsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -62,6 +65,17 @@ public sealed class LyricsPipelineService
             }
             catch { }
         }
+    }
+
+    public bool ClearManualOverride(string? songKey)
+    {
+        if (string.IsNullOrWhiteSpace(songKey)) return false;
+        if (_configStore.Current.ManualOverrides.Remove(songKey))
+        {
+            _configStore.Save(createRollingBackup: false);
+            return true;
+        }
+        return false;
     }
 
     public long GetTotalCacheBytes()
@@ -123,62 +137,145 @@ public sealed class LyricsPipelineService
 
         if (!forceRefresh && _memoryCache.TryGetValue(playback.SongKey, out var cached))
         {
+            cached.IsFinal = true;
             return cached;
         }
+
+        long nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var diskHit = !forceRefresh ? TryLoadFromDiskLyricsCache(playback.SongKey) : null;
+        LyricDocumentDto? preservedFallbackDoc = null;
+        string? knownCatalogIdOverride = null;
+        bool hasUpgradableAppleCacheOverride = false;
 
         // Check saved manual override for this track first
         if (!forceRefresh && _configStore.Current.ManualOverrides.TryGetValue(playback.SongKey, out var manualRef))
         {
-            var overrideDoc = await LoadCandidateAsync(manualRef.Source, manualRef.Id, null, playback.SongKey, ct);
-            if (overrideDoc is { Lines.Count: > 0 } && !manualRef.TranslationOnly)
+            if (string.Equals(manualRef.Source, "apple-cache", StringComparison.OrdinalIgnoreCase) && !manualRef.TranslationOnly)
             {
-                FinalizeDoc(overrideDoc);
-                overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
-                _memoryCache[playback.SongKey] = overrideDoc;
-                SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
-                return overrideDoc;
+                // Legacy/pinned apple-cache override points to the same Apple catalog track.
+                // Never let a line-by-line/no-romaji apple-cache override block a superior word-by-word AMLL / Apple API doc!
+                knownCatalogIdOverride = manualRef.Id;
+                var overrideDoc = await LoadCandidateAsync(manualRef.Source, manualRef.Id, null, playback.SongKey, ct);
+                if (overrideDoc is { Lines.Count: > 0 }) FinalizeDoc(overrideDoc);
+
+                if (diskHit is { Lines.Count: > 0 } && ScoreDocQuality(diskHit) > ScoreDocQuality(overrideDoc) && diskHit.HasWordTiming)
+                {
+                    ClearManualOverride(playback.SongKey);
+                    FinalizeDoc(diskHit);
+                    diskHit.CacheVersion = CurrentCacheVersion;
+                    diskHit.IsFinal = true;
+                    diskHit.StatusMessage = BuildStatusBadge(diskHit);
+                    _memoryCache[playback.SongKey] = diskHit;
+                    SaveToDiskLyricsCache(playback.SongKey, diskHit);
+                    return diskHit;
+                }
+
+                if (overrideDoc is { Lines.Count: > 0 } && overrideDoc.HasWordTiming && (overrideDoc.HasRomaji || !overrideDoc.NeedsRomajiFallback))
+                {
+                    overrideDoc.CacheVersion = CurrentCacheVersion;
+                    overrideDoc.IsFinal = true;
+                    overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
+                    _memoryCache[playback.SongKey] = overrideDoc;
+                    SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
+                    return overrideDoc;
+                }
+
+                hasUpgradableAppleCacheOverride = true;
+                if (overrideDoc is { Lines.Count: > 0 })
+                {
+                    preservedFallbackDoc = overrideDoc;
+                }
+            }
+            else
+            {
+                var overrideDoc = await LoadCandidateAsync(manualRef.Source, manualRef.Id, null, playback.SongKey, ct);
+                if (overrideDoc is { Lines.Count: > 0 } && !manualRef.TranslationOnly)
+                {
+                    FinalizeDoc(overrideDoc);
+                    overrideDoc.CacheVersion = CurrentCacheVersion;
+                    overrideDoc.IsFinal = true;
+                    overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
+                    _memoryCache[playback.SongKey] = overrideDoc;
+                    SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
+                    return overrideDoc;
+                }
             }
         }
 
-        // Check persistent app disk lyrics cache (instant 0ms pre-cached recall on replay!)
-        if (!forceRefresh)
+        // Check persistent app disk lyrics cache (instant 0ms recall when schema & word-timing quality are up to date)
+        if (!forceRefresh && diskHit is { Lines.Count: > 0 })
         {
-            var diskHit = TryLoadFromDiskLyricsCache(playback.SongKey);
-            if (diskHit is { Lines.Count: > 0 })
+            FinalizeDoc(diskHit);
+            bool isFreshSchema = diskHit.CacheVersion >= CurrentCacheVersion;
+            bool isAlreadyHighQualityWordSync = diskHit.HasWordTiming
+                && diskHit.PrimarySource is ("apple-api" or "amll-db" or "apple-cache")
+                && (isFreshSchema || diskHit.HasRomaji || diskHit.Lines.Any(l => l.IsBG));
+            bool recentlyCheckedUpgrade = diskHit.LastUpgradeAttemptUnixMs.HasValue
+                && (nowUnixMs - diskHit.LastUpgradeAttemptUnixMs.Value) < UpgradeRetryWindowMs;
+            bool shouldUpgradeNonWordSync = _configStore.Current.EnableOnlineComplement
+                && !diskHit.HasWordTiming
+                && (!isFreshSchema || !recentlyCheckedUpgrade);
+
+            if (isAlreadyHighQualityWordSync || (isFreshSchema && !shouldUpgradeNonWordSync))
             {
-                FinalizeDoc(diskHit);
+                if (!isFreshSchema)
+                {
+                    diskHit.CacheVersion = CurrentCacheVersion;
+                    SaveToDiskLyricsCache(playback.SongKey, diskHit);
+                }
+                diskHit.IsFinal = true;
                 diskHit.StatusMessage = BuildStatusBadge(diskHit);
                 _memoryCache[playback.SongKey] = diskHit;
                 return diskHit;
             }
+
+            // Keep diskHit as immediate fallback while silently upgrading to word-by-word / v2 schema
+            if (ScoreDocQuality(diskHit) > ScoreDocQuality(preservedFallbackDoc))
+            {
+                preservedFallbackDoc = diskHit;
+            }
+            diskHit.IsFinal = false;
+            diskHit.StatusMessage = BuildStatusBadge(diskHit);
+            onProgressiveUpdate?.Invoke(diskHit);
         }
 
         // ==================== STEP 1: Zero-Latency Verified Local Apple Cache ====================
         var (instantAppleDoc, instantCatalogId) = _cache.TryFindVerifiedLocalMatchInstant(playback);
+        if (string.IsNullOrWhiteSpace(instantCatalogId) && !string.IsNullOrWhiteSpace(knownCatalogIdOverride))
+            instantCatalogId = knownCatalogIdOverride;
+
         LyricDocumentDto? primaryDoc = instantAppleDoc;
 
         if (primaryDoc is { Lines.Count: > 0 })
         {
             FinalizeDoc(primaryDoc);
+            primaryDoc.IsFinal = false;
             primaryDoc.StatusMessage = primaryDoc.HasTranslation
                 ? BuildStatusBadge(primaryDoc)
-                : "Apple 缓存（检索译文中…）";
-            onProgressiveUpdate?.Invoke(primaryDoc);
+                : "Apple 缓存（检索逐字与译文中…）";
+            if (ScoreDocQuality(primaryDoc) >= ScoreDocQuality(preservedFallbackDoc))
+                onProgressiveUpdate?.Invoke(primaryDoc);
         }
 
         if (!_configStore.Current.EnableOnlineComplement)
         {
-            if (primaryDoc is not null)
+            var offlineBest = ScoreDocQuality(primaryDoc) >= ScoreDocQuality(preservedFallbackDoc)
+                ? primaryDoc
+                : preservedFallbackDoc;
+            if (offlineBest is { Lines.Count: > 0 })
             {
-                primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-                _memoryCache[playback.SongKey] = primaryDoc;
-                SaveToDiskLyricsCache(playback.SongKey, primaryDoc);
-                return primaryDoc;
+                offlineBest.CacheVersion = CurrentCacheVersion;
+                offlineBest.IsFinal = true;
+                offlineBest.StatusMessage = BuildStatusBadge(offlineBest);
+                _memoryCache[playback.SongKey] = offlineBest;
+                SaveToDiskLyricsCache(playback.SongKey, offlineBest);
+                return offlineBest;
             }
             return new LyricDocumentDto
             {
                 SongKey = playback.SongKey,
                 PrimarySource = "none",
+                IsFinal = true,
                 StatusMessage = "未命中本地缓存（在线检索已关闭）"
             };
         }
@@ -186,8 +283,9 @@ public sealed class LyricsPipelineService
         // ==================== STEP 2: Launch ALL Sources Concurrently at t=0ms ====================
         string query = $"{playback.Title} {playback.Artist}".Trim();
 
-        // Direct Official Apple Music API runs concurrently whenever user token is configured!
-        var appleApiTask = primaryDoc is null && _appleApi.HasUserToken
+        // Direct Official Apple Music API runs concurrently whenever user token is configured
+        // and we don't already have word-by-word Apple lyrics!
+        var appleApiTask = (primaryDoc is null || !primaryDoc.HasWordTiming) && _appleApi.HasUserToken
             ? _appleApi.FetchOfficialLyricsAsync(playback, instantCatalogId, ct)
             : Task.FromResult<LyricDocumentDto?>(null);
 
@@ -195,13 +293,18 @@ public sealed class LyricsPipelineService
             ? _cache.TryFindVerifiedMatchAsync(playback, ct)
             : Task.FromResult<(LyricDocumentDto? Doc, string? ResolvedCatalogId)>((primaryDoc, instantCatalogId));
 
+        // Start AMLL TTML lookup at t=0ms whenever catalogId is already known!
+        var earlyAmAmllTask = !string.IsNullOrWhiteSpace(instantCatalogId)
+            ? _online.FetchAmllTtmlAsync("am-lyrics", instantCatalogId, playback.SongKey, ct)
+            : Task.FromResult<LyricDocumentDto?>(null);
+
         var ncmSearchTask = _online.SearchNetEaseAsync(query, playback.DurationMs, ct);
         var qqSearchTask = _online.SearchQQMusicAsync(query, playback.DurationMs, ct);
         var lrcLibTask = primaryDoc is null
             ? _online.SearchLrcLibAsync(playback.Title, playback.Artist, playback.DurationMs, ct)
             : Task.FromResult(new List<LyricSearchCandidate>());
 
-        // Wait for fast NetEase + QQ search (~1s) while official Apple API & iTunes verify continue in parallel
+        // Wait for fast NetEase + QQ search (~1s) while official Apple API, AMLL & iTunes verify continue in parallel
         await Task.WhenAll(ncmSearchTask, qqSearchTask);
 
         var bestNcm = OnlineLyricsService.PickBestCandidate(ncmSearchTask.Result, playback.Title, playback.Artist, playback.DurationMs);
@@ -217,9 +320,19 @@ public sealed class LyricsPipelineService
         var qqDoc = qqFetchTask.Result;
 
         // If direct Apple Music official API already completed, prefer its native syllable TTML!
-        if (primaryDoc is null && appleApiTask.IsCompletedSuccessfully && appleApiTask.Result is { Lines.Count: > 0 } fastApiDoc)
+        if ((primaryDoc is null || !primaryDoc.HasWordTiming) && appleApiTask.IsCompletedSuccessfully && appleApiTask.Result is { Lines.Count: > 0 } fastApiDoc)
         {
-            primaryDoc = fastApiDoc;
+            primaryDoc = UpgradePrimaryPreservingAux(fastApiDoc, primaryDoc);
+        }
+
+        // If early AMLL TTML (by Apple catalog ID) already completed with word-by-word timing, prefer it immediately!
+        if (earlyAmAmllTask.IsCompletedSuccessfully && earlyAmAmllTask.Result is { Lines.Count: > 0 } fastAmllDoc)
+        {
+            FinalizeDoc(fastAmllDoc);
+            if (primaryDoc is null || ScoreDocQuality(fastAmllDoc) > ScoreDocQuality(primaryDoc))
+            {
+                primaryDoc = UpgradePrimaryPreservingAux(fastAmllDoc, primaryDoc);
+            }
         }
 
         LyricSearchCandidate? bestLrcLib = null;
@@ -242,17 +355,19 @@ public sealed class LyricsPipelineService
                 MergeDocAuxOntoPrimary(primaryDoc, qqDoc, "qq");
 
             FinalizeDoc(primaryDoc);
+            primaryDoc.IsFinal = false;
             primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-            onProgressiveUpdate?.Invoke(primaryDoc);
+            if (ScoreDocQuality(primaryDoc) >= ScoreDocQuality(preservedFallbackDoc))
+                onProgressiveUpdate?.Invoke(primaryDoc);
         }
 
         // ==================== STEP 3: Silent Upgrade from Apple Official API / Apple Cache / AMLL TTML DB ====================
         LyricDocumentDto? officialApiDoc = null;
-        if (_appleApi.HasUserToken && primaryDoc?.PrimarySource != "apple-api")
+        if (_appleApi.HasUserToken && (primaryDoc?.PrimarySource != "apple-api" || primaryDoc.HasWordTiming == false))
         {
             try
             {
-                var finishedApi = await Task.WhenAny(appleApiTask, Task.Delay(2500, ct));
+                var finishedApi = await Task.WhenAny(appleApiTask, Task.Delay(3500, ct));
                 if (finishedApi == appleApiTask && appleApiTask.IsCompletedSuccessfully)
                     officialApiDoc = appleApiTask.Result;
             }
@@ -261,45 +376,58 @@ public sealed class LyricsPipelineService
 
         if (officialApiDoc is { Lines.Count: > 0 })
         {
-            primaryDoc = UpgradePrimaryPreservingAux(officialApiDoc, primaryDoc);
-            FinalizeDoc(primaryDoc);
-            primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-            onProgressiveUpdate?.Invoke(primaryDoc);
+            FinalizeDoc(officialApiDoc);
+            if (primaryDoc is null || ScoreDocQuality(officialApiDoc) >= ScoreDocQuality(primaryDoc))
+            {
+                primaryDoc = UpgradePrimaryPreservingAux(officialApiDoc, primaryDoc);
+                FinalizeDoc(primaryDoc);
+                primaryDoc.IsFinal = false;
+                primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
+                onProgressiveUpdate?.Invoke(primaryDoc);
+            }
         }
 
         LyricDocumentDto? verifiedAppleDoc = null;
         string? resolvedCatalogId = primaryDoc?.CatalogId ?? instantCatalogId;
-        if (primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache"))
+        if (primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache") || string.IsNullOrWhiteSpace(resolvedCatalogId))
         {
             try
             {
                 var finished = await Task.WhenAny(appleVerifyTask, Task.Delay(2000, ct));
                 if (finished == appleVerifyTask && appleVerifyTask.IsCompletedSuccessfully)
                 {
-                    (verifiedAppleDoc, resolvedCatalogId) = appleVerifyTask.Result;
+                    (verifiedAppleDoc, var foundId) = appleVerifyTask.Result;
+                    if (!string.IsNullOrWhiteSpace(foundId)) resolvedCatalogId = foundId;
                 }
             }
             catch { }
         }
 
-        if (verifiedAppleDoc is { Lines.Count: > 0 } && primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache"))
+        if (verifiedAppleDoc is { Lines.Count: > 0 } && primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache" or "amll-db"))
         {
-            primaryDoc = UpgradePrimaryPreservingAux(verifiedAppleDoc, primaryDoc);
-            FinalizeDoc(primaryDoc);
-            primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-            onProgressiveUpdate?.Invoke(primaryDoc);
+            FinalizeDoc(verifiedAppleDoc);
+            if (primaryDoc is null || ScoreDocQuality(verifiedAppleDoc) >= ScoreDocQuality(primaryDoc))
+            {
+                primaryDoc = UpgradePrimaryPreservingAux(verifiedAppleDoc, primaryDoc);
+                FinalizeDoc(primaryDoc);
+                primaryDoc.IsFinal = false;
+                primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
+                onProgressiveUpdate?.Invoke(primaryDoc);
+            }
         }
 
-        // Check AMLL TTML DB (by Apple catalog ID or NCM ID, bounded wait)
+        // Check AMLL TTML DB (reuse early t=0ms task when catalog ID matches, or start new one if resolved later)
         var amAmllTask = !string.IsNullOrWhiteSpace(resolvedCatalogId)
-            ? _online.FetchAmllTtmlAsync("am-lyrics", resolvedCatalogId, playback.SongKey, ct)
-            : Task.FromResult<LyricDocumentDto?>(null);
+            ? (string.Equals(resolvedCatalogId, instantCatalogId, StringComparison.OrdinalIgnoreCase)
+                ? earlyAmAmllTask
+                : _online.FetchAmllTtmlAsync("am-lyrics", resolvedCatalogId, playback.SongKey, ct))
+            : earlyAmAmllTask;
 
         LyricDocumentDto? amllDoc = null;
         try
         {
             var both = Task.WhenAll(amAmllTask, ncmAmllTask);
-            var done = await Task.WhenAny(both, Task.Delay(1600, ct));
+            var done = await Task.WhenAny(both, Task.Delay(2500, ct));
             if (done == both)
             {
                 amllDoc = amAmllTask.Result ?? ncmAmllTask.Result;
@@ -317,6 +445,7 @@ public sealed class LyricsPipelineService
 
         if (amllDoc is { Lines.Count: > 0 })
         {
+            FinalizeDoc(amllDoc);
             if (primaryDoc is null || primaryDoc.Lines.Count == 0)
             {
                 primaryDoc = amllDoc;
@@ -325,9 +454,24 @@ public sealed class LyricsPipelineService
             {
                 primaryDoc = UpgradePrimaryPreservingAux(amllDoc, primaryDoc);
             }
-            else if (!primaryDoc.HasTranslation && amllDoc.HasTranslation)
+            else if (primaryDoc.PrimarySource == "apple-cache" && amllDoc.HasWordTiming && amllDoc.HasRomaji && !primaryDoc.HasRomaji)
+            {
+                primaryDoc = UpgradePrimaryPreservingAux(amllDoc, primaryDoc);
+            }
+            else if ((!primaryDoc.HasTranslation && amllDoc.HasTranslation) || (!primaryDoc.HasRomaji && amllDoc.HasRomaji))
             {
                 MergeDocAuxOntoPrimary(primaryDoc, amllDoc, "amll-db");
+            }
+        }
+
+        // Never downgrade below an existing higher-quality cached document (e.g. during transient network hiccup)
+        if (preservedFallbackDoc is { Lines.Count: > 0 })
+        {
+            FinalizeDoc(preservedFallbackDoc);
+            if (primaryDoc is not null) FinalizeDoc(primaryDoc);
+            if (ScoreDocQuality(preservedFallbackDoc) > ScoreDocQuality(primaryDoc))
+            {
+                primaryDoc = preservedFallbackDoc;
             }
         }
 
@@ -337,11 +481,21 @@ public sealed class LyricsPipelineService
             {
                 SongKey = playback.SongKey,
                 PrimarySource = "none",
+                IsFinal = true,
                 StatusMessage = "暂未匹配到歌词，点击右下角搜索可手动匹配"
             };
         }
 
+        // Auto-clear obsolete apple-cache manual override once upgraded to superior word-by-word AMLL / Apple API doc
+        if (hasUpgradableAppleCacheOverride && primaryDoc.HasWordTiming && primaryDoc.PrimarySource is ("amll-db" or "apple-api"))
+        {
+            ClearManualOverride(playback.SongKey);
+        }
+
         FinalizeDoc(primaryDoc);
+        primaryDoc.CacheVersion = CurrentCacheVersion;
+        primaryDoc.IsFinal = true;
+        primaryDoc.LastUpgradeAttemptUnixMs = nowUnixMs;
         primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
         _memoryCache[playback.SongKey] = primaryDoc;
         SaveToDiskLyricsCache(playback.SongKey, primaryDoc);
@@ -354,13 +508,19 @@ public sealed class LyricsPipelineService
         CancellationToken ct)
     {
         if (!playback.HasSession || string.IsNullOrWhiteSpace(playback.Title)) return null;
-        if (currentDoc is { PrimarySource: "apple-cache" or "apple-api", HasWordTiming: true }) return null;
+        if (currentDoc is { PrimarySource: "apple-cache" or "apple-api" or "amll-db", HasWordTiming: true }) return null;
 
         var (appleDoc, _) = await _cache.TryFindVerifiedMatchAsync(playback, ct);
         if (appleDoc is null || appleDoc.Lines.Count == 0) return null;
 
         var upgraded = UpgradePrimaryPreservingAux(appleDoc, currentDoc);
         FinalizeDoc(upgraded);
+        if (currentDoc is not null && ScoreDocQuality(upgraded) <= ScoreDocQuality(currentDoc))
+            return null;
+
+        upgraded.CacheVersion = CurrentCacheVersion;
+        upgraded.IsFinal = true;
+        upgraded.LastUpgradeAttemptUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         upgraded.StatusMessage = BuildStatusBadge(upgraded);
         _memoryCache[playback.SongKey] = upgraded;
         SaveToDiskLyricsCache(playback.SongKey, upgraded);
@@ -465,6 +625,10 @@ public sealed class LyricsPipelineService
             }
         }
 
+        result.CacheVersion = CurrentCacheVersion;
+        result.IsFinal = true;
+        result.LastUpgradeAttemptUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
         if (!string.IsNullOrWhiteSpace(currentPlayback.SongKey))
         {
             _memoryCache[currentPlayback.SongKey] = result;
@@ -541,6 +705,26 @@ public sealed class LyricsPipelineService
                 primary.RomajiSource = secSource;
             }
         }
+    }
+
+    private static int ScoreDocQuality(LyricDocumentDto? doc)
+    {
+        if (doc is null || doc.Lines.Count == 0) return 0;
+        int score = doc.PrimarySource switch
+        {
+            "apple-api" => 40,
+            "amll-db" => 38,
+            "apple-cache" => 30,
+            "netease" => 20,
+            "qq" => 18,
+            "lrclib" => 10,
+            _ => 5
+        };
+        if (doc.HasWordTiming) score += 100;
+        if (doc.HasRomaji) score += 30;
+        if (doc.HasTranslation) score += 20;
+        if (doc.Lines.Any(l => l.IsBG)) score += 10;
+        return score;
     }
 
     private static void FinalizeDoc(LyricDocumentDto doc)

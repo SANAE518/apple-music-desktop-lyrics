@@ -1,4 +1,15 @@
-import type { AppConfig, AutoCalibrationStatus, CacheStats, LyricDocumentDto, LyricSearchCandidate, PlaybackSnapshot, SettingsWindowState } from './types';
+import type {
+  AppConfig,
+  AppMetaInfo,
+  AutoCalibrationStatus,
+  CacheStats,
+  CrashReportInfo,
+  LyricDocumentDto,
+  LyricSearchCandidate,
+  PlaybackSnapshot,
+  SettingsWindowState,
+  UpdateStateInfo,
+} from './types';
 
 declare global {
   interface Window {
@@ -22,6 +33,11 @@ export type HostMessage =
   | { type: 'cache-stats'; payload: CacheStats }
   | { type: 'auto-calibration'; payload: AutoCalibrationStatus }
   | { type: 'settings-window-state'; payload: SettingsWindowState }
+  | { type: 'main-window-revealed'; payload: { revealedAtUnixMs: number } }
+  | { type: 'app-meta'; payload: AppMetaInfo }
+  | { type: 'update-state'; payload: UpdateStateInfo }
+  | { type: 'pending-crash-report'; payload: CrashReportInfo | null }
+  | { type: 'crash-report-saved'; payload: CrashReportInfo }
   | { type: 'toast'; payload: { message: string } };
 
 export function postToHost(type: string, payload?: unknown): void {

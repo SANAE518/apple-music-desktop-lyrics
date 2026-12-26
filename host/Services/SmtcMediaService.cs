@@ -596,7 +596,9 @@ public sealed class SmtcMediaService : IDisposable
            || appId.Contains("AppleInc.AppleMusicWin", StringComparison.OrdinalIgnoreCase);
 
     public static string NormalizeSongKey(string title, string artist)
-        => $"{title.Trim().ToLowerInvariant()}|{artist.Trim().ToLowerInvariant()}";
+        => string.IsNullOrWhiteSpace(title)
+            ? string.Empty
+            : $"{title.Trim().ToLowerInvariant()}|{artist.Trim().ToLowerInvariant()}";
 
     public void Dispose()
     {

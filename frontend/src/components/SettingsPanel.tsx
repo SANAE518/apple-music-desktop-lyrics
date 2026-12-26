@@ -17,24 +17,32 @@ import {
   Rewind,
   Check,
   FastForward,
+  FolderOpen,
+  ExternalLink,
+  RefreshCw,
+  Copy,
+  Mail,
 } from 'lucide-react';
 import {
   formatBytes,
   getActiveArgb,
   type AnimationMode,
   type AppConfig,
+  type AppMetaInfo,
   type AutoCalibrationStatus,
   type BackdropStyle,
   type CacheStats,
   type LayoutMode,
   type PlaybackSnapshot,
+  type UpdateStateInfo,
 } from '../types';
 import { postToHost } from '../bridge';
 import { clearRomajiCache } from '../services/romajiService';
 import { ColorWheelPicker } from './ColorWheelPicker';
 import { ToggleSwitch } from './ToggleSwitch';
+import authorAvatar from '../assets/author-avatar.jpg';
 
-export type SettingsCategory = 'appearance' | 'lyrics' | 'sources' | 'maintenance';
+export type SettingsCategory = 'appearance' | 'lyrics' | 'sources' | 'maintenance' | 'about';
 
 interface SettingsPanelProps {
   activeCategory: SettingsCategory;
@@ -42,6 +50,9 @@ interface SettingsPanelProps {
   playback: PlaybackSnapshot | null;
   cacheStats: CacheStats;
   autoCalStatus: AutoCalibrationStatus | null;
+  appMeta: AppMetaInfo;
+  updateState: UpdateStateInfo;
+  onNotify?: (message: string) => void;
 }
 
 const BACKDROP_OPTIONS: { id: BackdropStyle; label: string }[] = [
@@ -75,11 +86,43 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   playback,
   cacheStats,
   autoCalStatus,
+  appMeta,
+  updateState,
+  onNotify,
 }) => {
   const [confirmMode, setConfirmMode] = useState<'none' | 'clear-cache' | 'reset-all'>('none');
   const [resetTrackRecords, setResetTrackRecords] = useState(false);
   const [showManualToken, setShowManualToken] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const handleCopyText = async (key: string, value: string, label: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedKey(key);
+      onNotify?.(`已复制${label}：${value}`);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1800);
+    } catch {
+      onNotify?.(`复制失败，请手动选中：${value}`);
+    }
+  };
+
+  const openExternal = (url: string) => {
+    postToHost('open-external-url', { url });
+  };
 
   useEffect(() => {
     postToHost('get-cache-stats');
@@ -746,6 +789,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <Trash2 size={13} /> 清除缓存
                 </button>
               </div>
+
+              <div className="maintenance-row">
+                <div className="maint-meta">
+                  <span className="setting-title">运行与崩溃日志</span>
+                  <small>遇到异常时可一键打开脱敏日志目录，不含个人登录凭证</small>
+                </div>
+                <button
+                  type="button"
+                  className="mini-action"
+                  data-action="open-logs-folder"
+                  onClick={() => postToHost('open-logs-folder')}
+                >
+                  <FolderOpen size={13} /> 打开日志文件夹
+                </button>
+              </div>
             </section>
 
             <section className="settings-card">
@@ -766,6 +824,226 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <RotateCcw size={13} /> 重置所有设置
                 </button>
               </div>
+            </section>
+          </>
+        )}
+
+        {activeCategory === 'about' && (
+          <>
+            {/* Card 1: Brand, Dynamic Version & Auto-Update */}
+            <section className="settings-card">
+              <div className="about-brand-row">
+                <div className="about-brand-left">
+                  <img
+                    className="about-app-icon"
+                    src="./logo-full.png"
+                    alt="Apple Music 桌面歌词"
+                    draggable={false}
+                  />
+                  <div className="about-brand-meta">
+                    <div className="about-brand-title-line">
+                      <h4>Apple Music 桌面歌词</h4>
+                      <span className="about-version-pill" data-testid="app-version-pill">
+                        v{appMeta.version || updateState.currentVersion || '1.5.0'}
+                      </span>
+                    </div>
+                    <span className="settings-card-sub">
+                      轻量级 Windows 11 原生双声部逐字桌面歌词提取与展示器
+                    </span>
+                  </div>
+                </div>
+
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="mini-action"
+                    data-about-link="github"
+                    onClick={() =>
+                      openExternal(
+                        appMeta.repoUrl || 'https://github.com/SANAE518/apple-music-desktop-lyrics'
+                      )
+                    }
+                  >
+                    <ExternalLink size={13} /> 项目主页 (GitHub)
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-action primary"
+                    data-action="check-updates"
+                    disabled={
+                      updateState.status === 'checking' ||
+                      updateState.status === 'downloading' ||
+                      updateState.status === 'installing'
+                    }
+                    onClick={() => postToHost('check-updates')}
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={updateState.status === 'checking' ? 'spin-icon' : ''}
+                    />{' '}
+                    {updateState.status === 'checking' ? '检查中…' : '检查更新'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-rows">
+                <div className="setting-row compact">
+                  <div className="setting-meta">
+                    <div className="setting-title">启动时自动检查更新</div>
+                    <div className="setting-desc">
+                      进入主界面稳定后后台静默检测 GitHub Releases 新版本，断网时静默忽略
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={config.autoCheckUpdates !== false}
+                    onChange={(next) => patch({ autoCheckUpdates: next })}
+                    ariaLabel="启动时自动检查更新"
+                  />
+                </div>
+              </div>
+
+              {updateState.status !== 'idle' && (
+                <div className={`about-update-box status-${updateState.status}`}>
+                  <div className="about-update-head">
+                    <span className="about-update-msg">{updateState.message}</span>
+                    {updateState.status === 'available' && (
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="mini-action primary"
+                          onClick={() => postToHost('install-update')}
+                        >
+                          <Download size={13} /> 立即更新
+                        </button>
+                        {updateState.releasePageUrl && (
+                          <button
+                            type="button"
+                            className="mini-action"
+                            onClick={() => openExternal(updateState.releasePageUrl!)}
+                          >
+                            前往下载页
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {updateState.releaseNotes && updateState.status === 'available' && (
+                    <div className="about-update-notes">{updateState.releaseNotes}</div>
+                  )}
+
+                  {(updateState.status === 'downloading' ||
+                    updateState.status === 'installing') && (
+                    <div className="about-progress-wrap">
+                      <div className="about-progress-track">
+                        <div
+                          className="about-progress-fill"
+                          style={{ width: `${Math.max(2, updateState.progressPercent)}%` }}
+                        />
+                      </div>
+                      <span className="about-progress-pct">{updateState.progressPercent}%</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {/* Card 2: Author & Contact Info with Compact 40x40 Circular Avatar (Fig 13) */}
+            <section className="settings-card">
+              <div className="about-author-head">
+                <img
+                  className="about-author-avatar"
+                  src={authorAvatar}
+                  alt="作者头像"
+                  draggable={false}
+                />
+                <div className="about-author-meta">
+                  <h4>作者与联系方式</h4>
+                  <span className="settings-card-sub">
+                    欢迎反馈 Bug、提出建议或联系侵权处理
+                  </span>
+                </div>
+              </div>
+
+              <div className="about-contact-list">
+                <div className="about-contact-row">
+                  <span className="about-contact-label">作者推特 (X)</span>
+                  <div className="about-contact-values">
+                    <button
+                      type="button"
+                      className="about-link-chip"
+                      onClick={() => openExternal('https://x.com/th_KochiyaSanae')}
+                    >
+                      @th_KochiyaSanae <ExternalLink size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="about-link-chip"
+                      onClick={() => openExternal('https://x.com/SANAE518_')}
+                    >
+                      @SANAE518_ <ExternalLink size={11} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="about-contact-row">
+                  <span className="about-contact-label">作者 QQ</span>
+                  <div className="about-contact-values">
+                    <span className="about-mono-val">1981025731</span>
+                    <button
+                      type="button"
+                      className="about-copy-btn"
+                      data-copy="qq"
+                      onClick={() => handleCopyText('qq', '1981025731', ' QQ 号')}
+                    >
+                      {copiedKey === 'qq' ? <Check size={11} /> : <Copy size={11} />}
+                      {copiedKey === 'qq' ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="about-contact-row is-emails">
+                  <span className="about-contact-label">作者邮箱</span>
+                  <div className="about-email-list">
+                    {[
+                      '2896768805xu@gmail.com',
+                      'sanae518@foxmail.com',
+                      '1981025731@qq.com',
+                    ].map((email) => (
+                      <div key={email} className="about-email-item">
+                        <button
+                          type="button"
+                          className="about-email-link"
+                          onClick={() => openExternal(`mailto:${email}`)}
+                          title={`发送邮件至 ${email}`}
+                        >
+                          <Mail size={12} />
+                          <span>{email}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="about-copy-btn"
+                          data-copy={email}
+                          onClick={() => handleCopyText(email, email, '邮箱')}
+                        >
+                          {copiedKey === email ? <Check size={11} /> : <Copy size={11} />}
+                          {copiedKey === email ? '已复制' : '复制'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Card 3: Disclaimer (strictly verbatim per v1.5 Section 2.5.1) */}
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h4>免责申明</h4>
+              </div>
+              <p className="about-disclaimer-text">
+                在我用 apple music 之后我就很想搞个桌面歌词，然后我去 b站找了一圈发现要么就是做的有点烂要么就是没人做（）md 自己搞一个算了。结果发现 ai太好用了（喜）如果有啥侵权的或者啥别的可能有问题的东西请一定第一时间联系我。呃呃我应该会尽快看到然后加班的（）
+              </p>
             </section>
           </>
         )}

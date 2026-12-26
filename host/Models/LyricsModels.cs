@@ -35,6 +35,9 @@ public sealed class LyricDocumentDto
     public bool NeedsRomajiFallback { get; set; }
     public List<LyricLineDto> Lines { get; set; } = new();
     public string StatusMessage { get; set; } = string.Empty;
+    public int CacheVersion { get; set; }
+    public bool IsFinal { get; set; } = true;
+    public long? LastUpgradeAttemptUnixMs { get; set; }
 }
 
 public sealed class LyricSearchCandidate

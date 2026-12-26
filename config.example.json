@@ -28,6 +28,7 @@
   "fontSize": 26,
   "animationMode": "fluid",
   "frameRateMode": 60,
+  "autoCheckUpdates": true,
   "enableBlurDepth": true,
   "enableSpring": true,
   "enableScale": true,
