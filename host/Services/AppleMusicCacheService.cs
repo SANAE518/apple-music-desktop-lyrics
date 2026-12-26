@@ -5,10 +5,8 @@ using AppleMusicLyrics.Models;
 namespace AppleMusicLyrics.Services;
 
 /// <summary>
-/// Tier 1 Lyrics Source: Extracts official Apple Music TTML word/line-synced lyrics directly
-/// from Windows Apple Music client's local INetCache (syllable-lyrics*.json & ttmlLyrics*.json),
-/// with strict track verification (never returns stale previous-song cache) and FileSystemWatcher
-/// for silent mid-song hot-upgrades when the user opens Apple Music's lyrics panel.
+/// Local Apple Music INetCache extractor with strict track verification, FileSystemWatcher
+/// silent hot-upgrades, and strict keyword filtering during manual search (v1.2).
 /// </summary>
 public sealed class AppleMusicCacheService : IDisposable
 {
@@ -19,6 +17,7 @@ public sealed class AppleMusicCacheService : IDisposable
     private readonly List<FileSystemWatcher> _watchers = new();
     private System.Threading.Timer? _watchDebounce;
     private Action? _onCacheChanged;
+    private volatile bool _disposed;
 
     public sealed record CachedLyricsEntry(
         string CatalogId,
@@ -45,8 +44,29 @@ public sealed class AppleMusicCacheService : IDisposable
         LoadDiskCache();
     }
 
+    public long GetAppCacheBytes()
+    {
+        try
+        {
+            return File.Exists(_diskCachePath) ? new FileInfo(_diskCachePath).Length : 0;
+        }
+        catch { return 0; }
+    }
+
+    public void ClearAppCache()
+    {
+        _catalogInfoCache.Clear();
+        _songKeyToCatalogId.Clear();
+        try
+        {
+            if (File.Exists(_diskCachePath)) File.Delete(_diskCachePath);
+        }
+        catch { }
+    }
+
     public void StartWatchingCache(Action onCacheUpdated)
     {
+        if (_disposed) return;
         _onCacheChanged = onCacheUpdated;
         StopWatchingCache();
 
@@ -72,16 +92,22 @@ public sealed class AppleMusicCacheService : IDisposable
 
     private void OnWatcherEvent(object sender, FileSystemEventArgs e)
     {
+        if (_disposed) return;
         var name = Path.GetFileName(e.FullPath);
         if (!name.Contains("lyric", StringComparison.OrdinalIgnoreCase)
             && !name.Contains("ttml", StringComparison.OrdinalIgnoreCase))
             return;
 
-        _watchDebounce?.Dispose();
-        _watchDebounce = new System.Threading.Timer(_ =>
+        try
         {
-            try { _onCacheChanged?.Invoke(); } catch { }
-        }, null, 650, Timeout.Infinite);
+            _watchDebounce?.Dispose();
+            _watchDebounce = new System.Threading.Timer(_ =>
+            {
+                if (_disposed) return;
+                try { _onCacheChanged?.Invoke(); } catch { }
+            }, null, 650, Timeout.Infinite);
+        }
+        catch { }
     }
 
     private void StopWatchingCache()
@@ -147,12 +173,17 @@ public sealed class AppleMusicCacheService : IDisposable
 
                     using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                     using var doc = JsonDocument.Parse(fs);
-                    if (!doc.RootElement.TryGetProperty("data", out var dataArr) || dataArr.ValueKind != JsonValueKind.Array || dataArr.GetArrayLength() == 0)
+                    if (!doc.RootElement.TryGetProperty("data", out var dataArr)
+                        || dataArr.ValueKind != JsonValueKind.Array
+                        || dataArr.GetArrayLength() == 0)
                         continue;
 
                     var first = dataArr[0];
-                    string? id = first.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-                    if (!first.TryGetProperty("attributes", out var attrs)) continue;
+                    string? id = first.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                        ? idEl.GetString()
+                        : null;
+                    if (!first.TryGetProperty("attributes", out var attrs) || attrs.ValueKind != JsonValueKind.Object)
+                        continue;
 
                     string? ttml = null;
                     if (attrs.TryGetProperty("ttmlLocalizations", out var ttmlLoc) && ttmlLoc.ValueKind == JsonValueKind.String)
@@ -164,7 +195,9 @@ public sealed class AppleMusicCacheService : IDisposable
 
                     if (string.IsNullOrWhiteSpace(id)
                         && attrs.TryGetProperty("playParams", out var pp)
-                        && pp.TryGetProperty("catalogId", out var cid))
+                        && pp.ValueKind == JsonValueKind.Object
+                        && pp.TryGetProperty("catalogId", out var cid)
+                        && cid.ValueKind == JsonValueKind.String)
                     {
                         id = cid.GetString();
                     }
@@ -213,15 +246,19 @@ public sealed class AppleMusicCacheService : IDisposable
                     using var doc = JsonDocument.Parse(fs);
 
                     if (doc.RootElement.TryGetProperty("resources", out var res)
+                        && res.ValueKind == JsonValueKind.Object
                         && res.TryGetProperty("songs", out var songs)
                         && songs.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var prop in songs.EnumerateObject())
                         {
-                            if (!prop.Value.TryGetProperty("attributes", out var attr)) continue;
-                            string title = attr.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-                            string artist = attr.TryGetProperty("artistName", out var a) ? a.GetString() ?? "" : "";
-                            string album = attr.TryGetProperty("albumName", out var al) ? al.GetString() ?? "" : "";
+                            if (prop.Value.ValueKind != JsonValueKind.Object
+                                || !prop.Value.TryGetProperty("attributes", out var attr)
+                                || attr.ValueKind != JsonValueKind.Object)
+                                continue;
+                            string title = attr.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() ?? "" : "";
+                            string artist = attr.TryGetProperty("artistName", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() ?? "" : "";
+                            string album = attr.TryGetProperty("albumName", out var al) && al.ValueKind == JsonValueKind.String ? al.GetString() ?? "" : "";
                             double dur = attr.TryGetProperty("durationInMillis", out var d) && d.TryGetDouble(out var dv) ? dv : 0;
                             if (!string.IsNullOrWhiteSpace(title))
                                 _catalogInfoCache[prop.Name] = new CatalogTrackInfo(prop.Name, title, artist, album, dur);
@@ -233,10 +270,6 @@ public sealed class AppleMusicCacheService : IDisposable
         }
     }
 
-    /// <summary>
-    /// Zero-network instant check against verified local cache + persisted catalog map.
-    /// Strict match ONLY — never returns an unverified previous song's cache.
-    /// </summary>
     public (LyricDocumentDto? Doc, string? CatalogId) TryFindVerifiedLocalMatchInstant(PlaybackSnapshot playback)
     {
         var entries = ScanAllCachedLyrics();
@@ -269,9 +302,6 @@ public sealed class AppleMusicCacheService : IDisposable
         return (null, null);
     }
 
-    /// <summary>
-    /// Network-verified Apple Cache & CatalogId lookup (runs concurrently with online lyric sources).
-    /// </summary>
     public async Task<(LyricDocumentDto? Doc, string? ResolvedCatalogId)> TryFindVerifiedMatchAsync(
         PlaybackSnapshot playback,
         CancellationToken ct)
@@ -281,7 +311,6 @@ public sealed class AppleMusicCacheService : IDisposable
 
         var entries = ScanAllCachedLyrics();
 
-        // Concurrently verify recent unverified cached catalog IDs AND search iTunes for this track
         var unverifiedIds = entries
             .Select(e => e.CatalogId)
             .Where(id => long.TryParse(id, out _) && !_catalogInfoCache.ContainsKey(id))
@@ -319,39 +348,54 @@ public sealed class AppleMusicCacheService : IDisposable
             }
         }
 
-        // Strict v1.1 policy: NEVER blindly return an unverified file from INetCache!
         return (null, searchedId);
     }
 
-    public async Task<List<LyricSearchCandidate>> GetCachedCandidatesAsync(CancellationToken ct)
+    /// <summary>
+    /// v1.2 Fix (Section 2.2.1 Fig 5):
+    /// Strictly filter local Apple cache entries to ONLY tracks genuinely matching the search keyword/artist.
+    /// Never dump unrelated historical cache entries into search results!
+    /// </summary>
+    public async Task<List<LyricSearchCandidate>> GetCachedCandidatesAsync(string keyword, string artist, CancellationToken ct)
     {
+        var result = new List<LyricSearchCandidate>();
+        string cleanKw = CleanTitle(keyword);
+        string cleanAr = CleanTitle(artist);
+        if (string.IsNullOrWhiteSpace(cleanKw) && string.IsNullOrWhiteSpace(cleanAr))
+            return result;
+
         var entries = ScanAllCachedLyrics();
+        if (entries.Count == 0) return result;
         HarvestLocalCatalogMetadata();
 
         var missingIds = entries
             .Select(e => e.CatalogId)
             .Where(id => long.TryParse(id, out _) && !_catalogInfoCache.ContainsKey(id))
             .Distinct()
-            .Take(10)
+            .Take(8)
             .ToList();
         if (missingIds.Count > 0)
         {
             await LookupCatalogIdsAsync(missingIds, ct);
         }
 
-        var result = new List<LyricSearchCandidate>();
-        foreach (var e in entries.Take(15))
+        foreach (var e in entries)
         {
+            if (!_catalogInfoCache.TryGetValue(e.CatalogId, out var meta))
+                continue; // Do not show unverified/unknown catalog IDs for unrelated keyword searches
+
+            if (!MatchesManualQuery(meta.Title, meta.Artist, cleanKw, cleanAr))
+                continue;
+
             var parsed = TtmlParser.Parse(e.TtmlXml, "apple-cache", e.CatalogId);
-            _catalogInfoCache.TryGetValue(e.CatalogId, out var meta);
             result.Add(new LyricSearchCandidate
             {
                 Source = "apple-cache",
                 Id = e.CatalogId,
-                Title = meta?.Title ?? $"Apple Music 缓存 #{e.CatalogId}",
-                Artist = meta?.Artist ?? "Apple Music 本地缓存",
-                Album = meta?.Album ?? string.Empty,
-                DurationMs = meta?.DurationMs ?? (parsed.Lines.Count > 0 ? parsed.Lines[^1].EndTime : 0),
+                Title = meta.Title,
+                Artist = meta.Artist,
+                Album = meta.Album,
+                DurationMs = meta.DurationMs > 0 ? meta.DurationMs : (parsed.Lines.Count > 0 ? parsed.Lines[^1].EndTime : 0),
                 HasWordTiming = parsed.HasWordTiming,
                 HasTranslation = parsed.HasTranslation,
                 HasRomaji = parsed.HasRomaji,
@@ -362,15 +406,58 @@ public sealed class AppleMusicCacheService : IDisposable
         return result;
     }
 
+    private static bool MatchesManualQuery(string candTitle, string candArtist, string cleanKw, string cleanAr)
+    {
+        string ct = CleanTitle(candTitle);
+        string ca = CleanTitle(candArtist);
+        if (string.IsNullOrEmpty(ct)) return false;
+
+        bool titleMatch = string.IsNullOrEmpty(cleanKw)
+            || ct.Contains(cleanKw, StringComparison.OrdinalIgnoreCase)
+            || cleanKw.Contains(ct, StringComparison.OrdinalIgnoreCase);
+
+        if (!titleMatch)
+        {
+            // Also check core title before parenthetical suffixes like "(feat. ...)"
+            string kwBase = CleanTitle(StripParens(cleanKw));
+            if (kwBase.Length >= 2 && (ct.Contains(kwBase, StringComparison.OrdinalIgnoreCase) || kwBase.Contains(ct, StringComparison.OrdinalIgnoreCase)))
+                titleMatch = true;
+        }
+
+        if (!titleMatch) return false;
+
+        if (!string.IsNullOrEmpty(cleanAr) && !string.IsNullOrEmpty(ca))
+        {
+            bool artistMatch = ca.Contains(cleanAr, StringComparison.OrdinalIgnoreCase)
+                || cleanAr.Contains(ca, StringComparison.OrdinalIgnoreCase);
+            if (!artistMatch) return false;
+        }
+
+        return true;
+    }
+
+    private static string StripParens(string s)
+    {
+        int idx = s.IndexOfAny(['(', '（', '[', '【']);
+        return idx > 0 ? s[..idx] : s;
+    }
+
     public LyricDocumentDto? LoadFromCacheFile(string filePath, string catalogId, string songKey)
     {
         try
         {
+            if (!File.Exists(filePath)) return null;
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             using var doc = JsonDocument.Parse(fs);
-            var attrs = doc.RootElement.GetProperty("data")[0].GetProperty("attributes");
-            string? ttml = attrs.TryGetProperty("ttmlLocalizations", out var tl) ? tl.GetString()
-                : attrs.TryGetProperty("ttml", out var tp) ? tp.GetString() : null;
+            if (!doc.RootElement.TryGetProperty("data", out var data)
+                || data.ValueKind != JsonValueKind.Array
+                || data.GetArrayLength() == 0
+                || !data[0].TryGetProperty("attributes", out var attrs)
+                || attrs.ValueKind != JsonValueKind.Object)
+                return null;
+
+            string? ttml = attrs.TryGetProperty("ttmlLocalizations", out var tl) && tl.ValueKind == JsonValueKind.String ? tl.GetString()
+                : attrs.TryGetProperty("ttml", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
             if (string.IsNullOrWhiteSpace(ttml)) return null;
             var parsed = TtmlParser.Parse(ttml, "apple-cache", catalogId);
             parsed.SongKey = songKey;
@@ -392,21 +479,22 @@ public sealed class AppleMusicCacheService : IDisposable
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(3.0));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(3.5));
                 var url = $"https://itunes.apple.com/lookup?id={idParam}&country={country}&entity=song";
                 using var resp = await _http.GetAsync(url, timeoutCts.Token);
                 if (!resp.IsSuccessStatusCode) return;
                 var bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
                 using var doc = JsonDocument.Parse(bytes);
-                if (!doc.RootElement.TryGetProperty("results", out var results)) return;
+                if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+                    return;
 
                 foreach (var item in results.EnumerateArray())
                 {
                     if (!item.TryGetProperty("trackId", out var tidEl)) continue;
                     string cid = tidEl.GetRawText().Trim('"');
-                    string title = item.TryGetProperty("trackName", out var tn) ? tn.GetString() ?? "" : "";
-                    string artist = item.TryGetProperty("artistName", out var an) ? an.GetString() ?? "" : "";
-                    string album = item.TryGetProperty("collectionName", out var cn) ? cn.GetString() ?? "" : "";
+                    string title = item.TryGetProperty("trackName", out var tn) && tn.ValueKind == JsonValueKind.String ? tn.GetString() ?? "" : "";
+                    string artist = item.TryGetProperty("artistName", out var an) && an.ValueKind == JsonValueKind.String ? an.GetString() ?? "" : "";
+                    string album = item.TryGetProperty("collectionName", out var cn) && cn.ValueKind == JsonValueKind.String ? cn.GetString() ?? "" : "";
                     double dur = item.TryGetProperty("trackTimeMillis", out var tm) && tm.TryGetDouble(out var dv) ? dv : 0;
                     if (!string.IsNullOrWhiteSpace(title))
                         _catalogInfoCache.TryAdd(cid, new CatalogTrackInfo(cid, title, artist, album, dur));
@@ -432,13 +520,14 @@ public sealed class AppleMusicCacheService : IDisposable
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(3.0));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(3.5));
                 var url = $"https://itunes.apple.com/search?term={term}&entity=song&limit=6&country={country}";
                 using var resp = await _http.GetAsync(url, timeoutCts.Token);
                 if (!resp.IsSuccessStatusCode) return;
                 var bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
                 using var doc = JsonDocument.Parse(bytes);
-                if (!doc.RootElement.TryGetProperty("results", out var results)) return;
+                if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+                    return;
 
                 foreach (var item in results.EnumerateArray())
                 {
@@ -446,9 +535,9 @@ public sealed class AppleMusicCacheService : IDisposable
                     string cid = tidEl.GetRawText().Trim('"');
                     var info = new CatalogTrackInfo(
                         cid,
-                        item.TryGetProperty("trackName", out var tn) ? tn.GetString() ?? "" : "",
-                        item.TryGetProperty("artistName", out var an) ? an.GetString() ?? "" : "",
-                        item.TryGetProperty("collectionName", out var cn) ? cn.GetString() ?? "" : "",
+                        item.TryGetProperty("trackName", out var tn) && tn.ValueKind == JsonValueKind.String ? tn.GetString() ?? "" : "",
+                        item.TryGetProperty("artistName", out var an) && an.ValueKind == JsonValueKind.String ? an.GetString() ?? "" : "",
+                        item.TryGetProperty("collectionName", out var cn) && cn.ValueKind == JsonValueKind.String ? cn.GetString() ?? "" : "",
                         item.TryGetProperty("trackTimeMillis", out var tm) && tm.TryGetDouble(out var dv) ? dv : 0
                     );
                     _catalogInfoCache.TryAdd(cid, info);
@@ -474,12 +563,13 @@ public sealed class AppleMusicCacheService : IDisposable
         {
             if (!File.Exists(_diskCachePath)) return;
             using var doc = JsonDocument.Parse(File.ReadAllText(_diskCachePath));
-            if (doc.RootElement.TryGetProperty("songMap", out var sm))
+            if (doc.RootElement.TryGetProperty("songMap", out var sm) && sm.ValueKind == JsonValueKind.Object)
             {
                 foreach (var p in sm.EnumerateObject())
-                    if (p.Value.GetString() is string v) _songKeyToCatalogId[p.Name] = v;
+                    if (p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is string v)
+                        _songKeyToCatalogId[p.Name] = v;
             }
-            if (doc.RootElement.TryGetProperty("tracks", out var tr))
+            if (doc.RootElement.TryGetProperty("tracks", out var tr) && tr.ValueKind == JsonValueKind.Object)
             {
                 foreach (var p in tr.EnumerateObject())
                 {
@@ -500,7 +590,9 @@ public sealed class AppleMusicCacheService : IDisposable
                 songMap = _songKeyToCatalogId.Take(300).ToDictionary(k => k.Key, v => v.Value),
                 tracks = _catalogInfoCache.Take(500).ToDictionary(k => k.Key, v => v.Value)
             };
-            File.WriteAllText(_diskCachePath, JsonSerializer.Serialize(payload));
+            var tmp = _diskCachePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(payload));
+            File.Move(tmp, _diskCachePath, overwrite: true);
         }
         catch { }
     }
@@ -515,6 +607,8 @@ public sealed class AppleMusicCacheService : IDisposable
 
         string pTitle = CleanTitle(playback.Title);
         string iTitle = CleanTitle(info.Title);
+        if (string.IsNullOrEmpty(pTitle) || string.IsNullOrEmpty(iTitle)) return false;
+
         bool titleOk = pTitle == iTitle || pTitle.Contains(iTitle) || iTitle.Contains(pTitle);
         if (!titleOk) return false;
 
@@ -535,7 +629,8 @@ public sealed class AppleMusicCacheService : IDisposable
 
     public void Dispose()
     {
-        _watchDebounce?.Dispose();
+        _disposed = true;
+        try { _watchDebounce?.Dispose(); } catch { }
         StopWatchingCache();
     }
 }

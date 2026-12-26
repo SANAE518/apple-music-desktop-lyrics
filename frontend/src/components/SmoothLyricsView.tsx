@@ -8,10 +8,17 @@ interface SmoothLyricsViewProps {
   lyrics: LyricDocumentDto | null;
 }
 
+interface SmoothState {
+  activeSet: number[];
+  anchorIndex: number;
+  pastBeforeIndex: number;
+}
+
 /**
  * v1.2 Low-Load Smooth Switching (正常平稳切换 / 无跳动低负载模式):
- * - Preserves both main lyrics AND sub-lyrics (isBG / isDuet) with mirrored opposite-side alignment.
- * - Zero filter:blur, zero spring bounce, lightweight 100ms index check.
+ * - Supports MULTI-LINE CONCURRENT ACTIVATION (Section 2.3.1): all overlapping main & sub/x-bg
+ *   lines satisfying line.startTime <= nowMs <= line.endTime stay simultaneously active!
+ * - Zero filter:blur, zero spring bounce, bright readable active sub-lyrics (opacity 0.84).
  */
 export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
   config,
@@ -24,7 +31,11 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
     [lyrics]
   );
 
-  const [activeIndex, setActiveIndex] = useState<number>(-1);
+  const [state, setState] = useState<SmoothState>({
+    activeSet: [],
+    anchorIndex: -1,
+    pastBeforeIndex: 0,
+  });
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
 
@@ -33,59 +44,104 @@ export const SmoothLyricsView: React.FC<SmoothLyricsViewProps> = ({
 
   useEffect(() => {
     if (lines.length === 0) {
-      setActiveIndex(-1);
+      setState({ activeSet: [], anchorIndex: -1, pastBeforeIndex: 0 });
       return;
     }
 
-    const computeIndex = () => {
-      if (!playback || !playback.hasSession) return -1;
+    const computeState = (): SmoothState => {
+      if (!playback || !playback.hasSession) {
+        return { activeSet: [], anchorIndex: -1, pastBeforeIndex: 0 };
+      }
       const elapsed = playback.isPlaying ? Math.max(0, Date.now() - playback.anchorUnixMs) : 0;
       const nowMs = Math.max(0, playback.positionMs + elapsed + totalOffsetMs);
 
-      let idx = -1;
+      const active: number[] = [];
+      let lastStartedMain = -1;
+      let lastStartedAny = -1;
+
       for (let i = 0; i < lines.length; i++) {
-        if (lines[i].startTime <= nowMs) idx = i;
-        else break;
+        const ln = lines[i];
+        const end = ln.endTime > ln.startTime ? ln.endTime : ln.startTime + 4000;
+        if (ln.startTime <= nowMs) {
+          lastStartedAny = i;
+          if (!ln.isBG) lastStartedMain = i;
+          if (nowMs <= end) {
+            active.push(i);
+          }
+        }
       }
-      return idx;
+
+      // During brief inter-line gaps (< 3s), keep the most recently sung main line highlighted
+      if (active.length === 0 && lastStartedMain >= 0) {
+        const ln = lines[lastStartedMain];
+        if (nowMs - ln.endTime < 3000) {
+          active.push(lastStartedMain);
+        }
+      }
+
+      const primaryActiveMain = active.find((idx) => !lines[idx].isBG);
+      const anchor =
+        primaryActiveMain !== undefined
+          ? primaryActiveMain
+          : active.length > 0
+            ? active[0]
+            : lastStartedMain >= 0
+              ? lastStartedMain
+              : lastStartedAny;
+
+      const pastBefore = active.length > 0 ? active[0] : Math.max(0, lastStartedAny + 1);
+      return { activeSet: active, anchorIndex: anchor, pastBeforeIndex: pastBefore };
     };
 
-    setActiveIndex(computeIndex());
+    const updateIfChanged = () => {
+      const next = computeState();
+      setState((prev) => {
+        if (
+          prev.anchorIndex === next.anchorIndex &&
+          prev.pastBeforeIndex === next.pastBeforeIndex &&
+          prev.activeSet.length === next.activeSet.length &&
+          prev.activeSet.every((v, i) => v === next.activeSet[i])
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    updateIfChanged();
     if (!playback?.isPlaying) return;
 
-    const id = window.setInterval(() => {
-      const next = computeIndex();
-      setActiveIndex((prev) => (prev === next ? prev : next));
-    }, 100);
-
+    const id = window.setInterval(updateIfChanged, 80);
     return () => window.clearInterval(id);
   }, [lines, playback, totalOffsetMs]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    if (activeIndex < 0) {
+    if (state.anchorIndex < 0) {
       container.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    const targetEl = lineRefs.current[activeIndex];
+    const targetEl = lineRefs.current[state.anchorIndex];
     if (!targetEl) return;
 
     const anchorOffset = container.clientHeight * 0.34;
     const targetTop = Math.max(0, targetEl.offsetTop - anchorOffset);
     container.scrollTo({ top: targetTop, behavior: 'smooth' });
-  }, [activeIndex, lines]);
+  }, [state.anchorIndex, lines]);
 
   if (lines.length === 0) {
     return null;
   }
 
+  const activeLookup = new Set(state.activeSet);
+
   return (
     <div ref={containerRef} className={`smooth-lyrics-scroll align-${effectiveAlign}`}>
       <div className="smooth-lyrics-pad-top" />
       {lines.map((line, idx) => {
-        const isActive = idx === activeIndex;
-        const isPast = activeIndex >= 0 && idx < activeIndex;
+        const isActive = activeLookup.has(idx);
+        const isPast = !isActive && idx < state.pastBeforeIndex;
         const isSub = line.isBG || line.isDuet;
         return (
           <div

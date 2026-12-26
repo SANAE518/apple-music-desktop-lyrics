@@ -126,16 +126,22 @@ public static partial class TtmlParser
             }
         }
 
-        // Fill missing EndTime from next line's StartTime
+        // Fill missing EndTime ONLY from own words or next NON-BG main line's StartTime
+        // (v1.2 Fix 2.3.1: NEVER let an embedded x-bg sub-lyric's begin truncate its parent main line's end!)
         for (int i = 0; i < lines.Count; i++)
         {
             var ln = lines[i];
+            if (ln.Words.Count > 0)
+            {
+                double lastWordEnd = ln.Words.Max(w => w.EndTime);
+                if (double.IsNaN(ln.EndTime) || ln.EndTime < lastWordEnd)
+                    ln.EndTime = lastWordEnd;
+            }
             if (double.IsNaN(ln.EndTime) || ln.EndTime <= ln.StartTime)
             {
-                if (ln.Words.Count > 0 && ln.Words[^1].EndTime > ln.StartTime)
-                    ln.EndTime = ln.Words[^1].EndTime;
-                else if (i + 1 < lines.Count && lines[i + 1].StartTime > ln.StartTime)
-                    ln.EndTime = lines[i + 1].StartTime;
+                var nextNonBg = lines.Skip(i + 1).FirstOrDefault(x => !x.IsBG && x.StartTime > ln.StartTime);
+                if (nextNonBg is not null)
+                    ln.EndTime = nextNonBg.StartTime;
                 else
                     ln.EndTime = ln.StartTime + 4000;
             }

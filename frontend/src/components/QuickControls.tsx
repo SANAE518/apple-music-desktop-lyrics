@@ -39,15 +39,14 @@ export const QuickControls: React.FC<QuickControlsProps> = ({
 
   return (
     <div className={`quick-controls ${visible ? 'is-visible' : ''}`}>
-      {/* Liquid Glass ±50ms Timing Offset Pill */}
       <div
         className="lg-pill offset-pill"
-        title={`当前总补偿: ${totalOffset >= 0 ? '+' : ''}${totalOffset}ms（点击中间数值重置）`}
+        title={`当前总偏移: ${totalOffset >= 0 ? '+' : ''}${totalOffset}ms（点击中间数值重置）`}
       >
         <button
           className="scope-chip"
           onClick={() => setOffsetScope((s) => (s === 'song' ? 'global' : 'song'))}
-          title="切换单曲偏移 / 全局补偿（全局默认 +200ms）"
+          title="切换单曲专属偏移 / 全局偏移（默认 0ms 已校准）"
         >
           {offsetScope === 'song' ? '单曲' : '全局'}
         </button>
@@ -62,7 +61,6 @@ export const QuickControls: React.FC<QuickControlsProps> = ({
         </button>
       </div>
 
-      {/* Liquid Glass Pronunciation (Romaji) & Translation Toggles */}
       <div className="quick-row">
         <button
           className={`lg-pill pill-btn ${config.showRomaji ? 'active' : ''}`}

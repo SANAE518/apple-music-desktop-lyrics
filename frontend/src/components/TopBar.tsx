@@ -5,38 +5,42 @@ import { postToHost } from '../bridge';
 
 interface TopBarProps {
   visible: boolean;
+  dragMode: boolean;
   config: AppConfig;
   playback: PlaybackSnapshot | null;
   lyrics: LyricDocumentDto | null;
+  onToggleDragMode: () => void;
   onOpenSettings: () => void;
 }
 
+/**
+ * v1.2 Top Hover Bar (Section 2.1, Fig 6):
+ * - Direct dragging on song info area is REMOVED to prevent accidental drags.
+ * - Clicking the song info area opens or brings Windows Apple Music to the foreground.
+ * - Clicking the 4-way arrow drag icon enters/exits explicit full-window Drag Mode.
+ */
 export const TopBar: React.FC<TopBarProps> = ({
   visible,
+  dragMode,
   config,
   playback,
   lyrics,
+  onToggleDragMode,
   onOpenSettings,
 }) => {
   if (config.clickThrough) return null;
 
-  const handleDragMouseDown = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button')) return;
-    if (e.button === 0) {
-      postToHost('start-drag');
-    }
-  };
-
   const isSmooth = config.animationMode === 'smooth';
 
   return (
-    <div
-      className={`top-bar ${visible ? 'is-visible' : ''}`}
-      onMouseDown={handleDragMouseDown}
-      title="按住拖拽可转为自由浮动窗口"
-    >
+    <div className={`top-bar ${visible || dragMode ? 'is-visible' : ''} ${dragMode ? 'in-drag-mode' : ''}`}>
       <div className="top-bar-glass liquid-glass-bar">
-        <div className="track-pill">
+        <button
+          type="button"
+          className="track-pill track-pill-btn"
+          title="点击打开或前置 Apple Music"
+          onClick={() => postToHost('open-apple-music')}
+        >
           {playback?.coverDataUrl ? (
             <img src={playback.coverDataUrl} alt="" className="track-cover" />
           ) : (
@@ -53,7 +57,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               {lyrics?.statusMessage ? ` · ${lyrics.statusMessage}` : ''}
             </div>
           </div>
-        </div>
+        </button>
 
         <div className="top-actions">
           <button
@@ -66,23 +70,29 @@ export const TopBar: React.FC<TopBarProps> = ({
             {isSmooth ? <Zap size={13} /> : <Sparkles size={13} />}
           </button>
           <button
-            className={`lg-icon-btn ${config.layoutMode === 'dock-left' ? 'active' : ''}`}
+            className={`lg-icon-btn ${config.layoutMode === 'dock-left' && !dragMode ? 'active' : ''}`}
             title="左侧停靠 (Ctrl+Alt+←)"
-            onClick={() => postToHost('update-config', { layoutMode: 'dock-left' })}
+            onClick={() => {
+              if (dragMode) onToggleDragMode();
+              postToHost('update-config', { layoutMode: 'dock-left' });
+            }}
           >
             <PanelLeft size={13} />
           </button>
           <button
-            className={`lg-icon-btn ${config.layoutMode === 'dock-right' ? 'active' : ''}`}
+            className={`lg-icon-btn ${config.layoutMode === 'dock-right' && !dragMode ? 'active' : ''}`}
             title="右侧停靠 (Ctrl+Alt+→)"
-            onClick={() => postToHost('update-config', { layoutMode: 'dock-right' })}
+            onClick={() => {
+              if (dragMode) onToggleDragMode();
+              postToHost('update-config', { layoutMode: 'dock-right' });
+            }}
           >
             <PanelRight size={13} />
           </button>
           <button
-            className={`lg-icon-btn ${config.layoutMode === 'floating' ? 'active' : ''}`}
-            title="自由浮动（支持四边/四角缩放）"
-            onClick={() => postToHost('update-config', { layoutMode: 'floating' })}
+            className={`lg-icon-btn ${dragMode ? 'active drag-active-pulse' : config.layoutMode === 'floating' ? 'active-soft' : ''}`}
+            title={dragMode ? '点击退出拖拽模式并保存位置' : '点击进入全窗拖拽模式（拖离停靠自动转为自由浮动）'}
+            onClick={onToggleDragMode}
           >
             <Move size={13} />
           </button>
@@ -96,14 +106,20 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             className="lg-icon-btn"
             title="锁定鼠标穿透 (Ctrl+Alt+L)"
-            onClick={() => postToHost('toggle-click-through')}
+            onClick={() => {
+              if (dragMode) onToggleDragMode();
+              postToHost('toggle-click-through');
+            }}
           >
             <Lock size={13} />
           </button>
           <button
             className="lg-icon-btn"
             title="打开设置面板"
-            onClick={onOpenSettings}
+            onClick={() => {
+              if (dragMode) onToggleDragMode();
+              onOpenSettings();
+            }}
           >
             <Settings size={13} />
           </button>

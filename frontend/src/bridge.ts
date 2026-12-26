@@ -1,4 +1,4 @@
-import type { AppConfig, LyricDocumentDto, LyricSearchCandidate, PlaybackSnapshot } from './types';
+import type { AppConfig, CacheStats, LyricDocumentDto, LyricSearchCandidate, PlaybackSnapshot } from './types';
 
 declare global {
   interface Window {
@@ -18,12 +18,18 @@ export type HostMessage =
   | { type: 'lyrics'; payload: LyricDocumentDto }
   | { type: 'open-settings'; payload: null }
   | { type: 'open-search'; payload: null }
-  | { type: 'search-results'; payload: { requestId: string; candidates: LyricSearchCandidate[] } };
+  | { type: 'search-results'; payload: { requestId: string; candidates: LyricSearchCandidate[] } }
+  | { type: 'cache-stats'; payload: CacheStats }
+  | { type: 'toast'; payload: { message: string } };
 
 export function postToHost(type: string, payload?: unknown): void {
-  const webview = window.chrome?.webview;
-  if (webview) {
-    webview.postMessage({ type, payload: payload ?? null });
+  try {
+    const webview = window.chrome?.webview;
+    if (webview) {
+      webview.postMessage({ type, payload: payload ?? null });
+    }
+  } catch {
+    // Ignore transient bridge errors
   }
 }
 
@@ -32,9 +38,13 @@ export function subscribeHostMessages(listener: (msg: HostMessage) => void): () 
   if (!webview) return () => {};
 
   const handler = (ev: { data: unknown }) => {
-    const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
-    if (data && typeof data === 'object' && 'type' in data) {
-      listener(data as HostMessage);
+    try {
+      const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+      if (data && typeof data === 'object' && 'type' in data) {
+        listener(data as HostMessage);
+      }
+    } catch {
+      // Ignore malformed IPC frames
     }
   };
   webview.addEventListener('message', handler);

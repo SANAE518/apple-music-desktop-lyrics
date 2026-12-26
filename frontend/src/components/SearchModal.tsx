@@ -9,10 +9,12 @@ interface SearchModalProps {
   candidates: LyricSearchCandidate[];
   searching: boolean;
   onSearch: (keyword: string, artist: string) => void;
+  onClearResults: () => void;
   onClose: () => void;
 }
 
 const SOURCE_LABELS: Record<string, string> = {
+  'apple-api': 'Apple 官方',
   'apple-cache': 'Apple 缓存',
   'amll-db': 'AMLL DB',
   netease: '网易云',
@@ -34,18 +36,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   candidates,
   searching,
   onSearch,
+  onClearResults,
   onClose,
 }) => {
   const [keyword, setKeyword] = useState('');
   const [artist, setArtist] = useState('');
 
+  // v1.2 Fix (Section 2.2.1 Fig 5): Immediately clear stale results whenever modal opens or track switches!
   useEffect(() => {
-    if (open) {
-      const t = playback?.title || '';
-      const a = playback?.artist || '';
-      setKeyword(t);
-      setArtist(a);
-      if (t) onSearch(t, a);
+    if (!open) return;
+    onClearResults();
+    const t = playback?.title || '';
+    const a = playback?.artist || '';
+    setKeyword(t);
+    setArtist(a);
+    if (t.trim()) {
+      onSearch(t.trim(), a.trim());
     }
   }, [open, playback?.songKey]);
 
@@ -53,7 +59,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (keyword.trim()) onSearch(keyword.trim(), artist.trim());
+    const kw = keyword.trim();
+    const ar = artist.trim();
+    onClearResults();
+    if (kw) onSearch(kw, ar);
   };
 
   const apply = (candidate: LyricSearchCandidate, translationOnly: boolean) => {
@@ -93,47 +102,48 @@ export const SearchModal: React.FC<SearchModalProps> = ({
         </form>
 
         <div className="candidate-list">
-          {searching && candidates.length === 0 && (
-            <div className="empty-hint">正在并发查询本地缓存、网易云、QQ 音乐与 LRCLIB…</div>
+          {searching && (
+            <div className="empty-hint">正在并发查询本地匹配缓存、网易云、QQ 音乐与 LRCLIB…</div>
           )}
           {!searching && candidates.length === 0 && (
-            <div className="empty-hint">未找到匹配结果，请尝试精简歌名关键词</div>
+            <div className="empty-hint">未找到与当前关键词匹配的歌词，请尝试精简歌名后重新搜索</div>
           )}
-          {candidates.map((c) => (
-            <div key={`${c.source}-${c.id}`} className="candidate-card">
-              <div className="candidate-info">
-                <div className="candidate-title">
-                  <span className={`source-badge src-${c.source}`}>
-                    {SOURCE_LABELS[c.source] || c.source}
-                  </span>
-                  <span className="cand-name">{c.title}</span>
+          {!searching &&
+            candidates.map((c) => (
+              <div key={`${c.source}-${c.id}`} className="candidate-card">
+                <div className="candidate-info">
+                  <div className="candidate-title">
+                    <span className={`source-badge src-${c.source}`}>
+                      {SOURCE_LABELS[c.source] || c.source}
+                    </span>
+                    <span className="cand-name">{c.title}</span>
+                  </div>
+                  <div className="candidate-sub">
+                    {c.artist}
+                    {c.album ? ` · ${c.album}` : ''}
+                    {c.durationMs > 0 ? ` · ${formatDuration(c.durationMs)}` : ''}
+                  </div>
+                  {c.preview && <div className="candidate-preview">{c.preview}</div>}
                 </div>
-                <div className="candidate-sub">
-                  {c.artist}
-                  {c.album ? ` · ${c.album}` : ''}
-                  {c.durationMs > 0 ? ` · ${formatDuration(c.durationMs)}` : ''}
-                </div>
-                {c.preview && <div className="candidate-preview">{c.preview}</div>}
-              </div>
 
-              <div className="candidate-actions">
-                <button
-                  className="mini-action primary"
-                  onClick={() => apply(c, false)}
-                  title="用此源替换全部歌词"
-                >
-                  <Check size={12} /> 应用
-                </button>
-                <button
-                  className="mini-action"
-                  onClick={() => apply(c, true)}
-                  title="保留当前 Apple 逐字轴，仅合并此源的中文翻译"
-                >
-                  <Languages size={12} /> 仅补译
-                </button>
+                <div className="candidate-actions">
+                  <button
+                    className="mini-action primary"
+                    onClick={() => apply(c, false)}
+                    title="用此源替换全部歌词"
+                  >
+                    <Check size={12} /> 应用
+                  </button>
+                  <button
+                    className="mini-action"
+                    onClick={() => apply(c, true)}
+                    title="保留当前主时间轴，仅合并此源的中文翻译"
+                  >
+                    <Languages size={12} /> 仅补译
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
         </div>
       </div>
     </div>

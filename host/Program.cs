@@ -10,25 +10,21 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
-        var logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AppleMusicLyrics");
-        Directory.CreateDirectory(logDir);
-        var logPath = Path.Combine(logDir, "app.log");
-        void Log(string msg)
-        {
-            try { File.AppendAllText(logPath, $"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}"); } catch { }
-        }
-
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) => Log($"THREAD_EX: {e.Exception}");
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log($"UNHANDLED_EX: {e.ExceptionObject}");
-        TaskScheduler.UnobservedTaskException += (_, e) => { Log($"TASK_EX: {e.Exception}"); e.SetObserved(); };
+        Application.ThreadException += (_, e) => AppLogger.LogCrash("UIThread", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => AppLogger.LogCrash("AppDomain", e.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            AppLogger.LogCrash("UnobservedTask", e.Exception);
+            e.SetObserved();
+        };
 
-        Log("Main starting...");
+        AppLogger.Log("AppleMusicLyrics v1.2.0 starting...");
 
         _singleInstanceMutex = new Mutex(true, "Local\\AppleMusicDesktopLyrics_SingleInstance_v1", out bool createdNew);
         if (!createdNew)
         {
-            Log("Single instance mutex already held; exiting.");
+            AppLogger.Log("Single instance mutex already held; exiting.");
             return;
         }
 
@@ -38,29 +34,30 @@ internal static class Program
 
             var handler = new SocketsHttpHandler
             {
-                AutomaticDecompression = System.Net.DecompressionMethods.All
+                AutomaticDecompression = System.Net.DecompressionMethods.All,
+                ConnectTimeout = TimeSpan.FromSeconds(5),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(3)
             };
-            var http = new HttpClient(handler)
+            using var http = new HttpClient(handler)
             {
-                Timeout = TimeSpan.FromSeconds(10)
+                Timeout = TimeSpan.FromSeconds(8)
             };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36");
 
             var configStore = new ConfigStore();
             var smtc = new SmtcMediaService();
             var cacheService = new AppleMusicCacheService(http);
+            var appleApi = new AppleMusicApiService(http);
             var onlineService = new OnlineLyricsService(http);
-            var pipeline = new LyricsPipelineService(cacheService, onlineService, configStore);
+            var pipeline = new LyricsPipelineService(cacheService, appleApi, onlineService, configStore);
 
-            Log("Creating LyricsHostForm...");
-            using var form = new LyricsHostForm(configStore, smtc, cacheService, pipeline);
-            Log("Running Application.Run...");
+            using var form = new LyricsHostForm(configStore, smtc, cacheService, appleApi, pipeline);
             Application.Run(form);
-            Log("Application.Run exited normally.");
+            AppLogger.Log("Application exited cleanly.");
         }
         catch (Exception ex)
         {
-            Log($"FATAL: {ex}");
+            AppLogger.LogCrash("Main.Fatal", ex);
         }
         finally
         {

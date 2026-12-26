@@ -15,13 +15,183 @@ interface LyricsStageProps {
   lyrics: LyricDocumentDto | null;
 }
 
+interface InternalAmllWord {
+  startTime: number;
+  endTime: number;
+  word: string;
+  width: number;
+  height: number;
+  padding: number;
+  mainElement?: HTMLElement;
+}
+
+interface InternalAmllLineEl {
+  element: HTMLElement;
+  lyricLine: LyricLine;
+  splittedWords: InternalAmllWord[];
+}
+
+interface InternalAmllGroup {
+  element: HTMLElement;
+  isActive: boolean;
+  mainLine?: InternalAmllLineEl;
+  bgLine?: InternalAmllLineEl;
+}
+
+/**
+ * v1.2 Deterministic Concurrent Word-Progress & Non-Clipped Soft Glow Driver:
+ *
+ * Replaces AMLL's coupled cumulative-ribbon WebMaskAnimator (which caused sustained words like "穷"
+ * before a gap or alongside an overlapping x-bg sub-lyric to freeze half-lit!) with strict,
+ * per-word independent progress:
+ *   p = clamp((currentTime - word.startTime) / (word.endTime - word.startTime), 0, 1)
+ *
+ * - Both mainLine AND bgLine (plus any overlapping duet lines) advance completely independently.
+ * - Every word cleanly sweeps 0% -> 100% by word.endTime (NEVER freezes half-lit).
+ * - Multi-layer soft text-shadow glow fades smoothly with word progress and NEVER clips into a hard box.
+ */
+function driveLineWordsConcurrent(
+  lineEl: InternalAmllLineEl | undefined,
+  currentMs: number,
+  groupIsActive: boolean,
+  isSubLine: boolean
+): void {
+  if (!lineEl || !lineEl.element || !lineEl.element.isConnected) return;
+  const words = lineEl.splittedWords;
+  if (!words || words.length === 0) return;
+
+  let firstStart = Infinity;
+  let lastEnd = -Infinity;
+  for (let i = 0; i < words.length; i++) {
+    if (words[i].startTime < firstStart) firstStart = words[i].startTime;
+    if (words[i].endTime > lastEnd) lastEnd = words[i].endTime;
+  }
+  if (!Number.isFinite(firstStart) || !Number.isFinite(lastEnd)) return;
+
+  const isOwnWindow = currentMs >= firstStart - 80 && currentMs <= lastEnd + 360;
+  const isSinging = groupIsActive || isOwnWindow;
+
+  lineEl.element.classList.toggle('v12-line-singing', isOwnWindow);
+
+  // Skip per-word DOM updates for lines far outside active singing state once cleaned
+  const wasDriven = lineEl.element.dataset.v12Driven === '1';
+  if (!isSinging && !wasDriven) return;
+
+  if (!isSinging) {
+    lineEl.element.dataset.v12Driven = '0';
+    for (let i = 0; i < words.length; i++) {
+      const el = words[i].mainElement;
+      if (!el) continue;
+      if (el.dataset.v12Glow !== '0') {
+        el.style.textShadow = '';
+        el.dataset.v12Glow = '0';
+      }
+      // Reset past lines to fully lit or future lines to unlit cleanly
+      const targetPos = currentMs >= words[i].endTime ? '0px 0px' : '-999px 0px';
+      if (el.dataset.v12Pos !== targetPos) {
+        el.style.maskPosition = targetPos;
+        el.style.webkitMaskPosition = targetPos;
+        el.dataset.v12Pos = targetPos;
+      }
+    }
+    return;
+  }
+
+  lineEl.element.dataset.v12Driven = '1';
+  const dimAlpha = isSubLine ? 0.46 : 0.40;
+  const glowScale = isSubLine ? 0.78 : 1.0;
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const el = w.mainElement;
+    if (!el) continue;
+
+    // Lazily measure word box if AMLL hasn't measured it yet (prevents 0-width stuck mask)
+    let pad = w.padding;
+    let textW = w.width;
+    let textH = w.height;
+    if (textW <= 0 || textH <= 0) {
+      const cs = getComputedStyle(el);
+      pad = Number.parseFloat(cs.paddingLeft) || 0;
+      textW = Math.max(1, el.clientWidth - pad * 2);
+      textH = Math.max(12, el.clientHeight - pad * 2);
+      w.padding = pad;
+      w.width = textW;
+      w.height = textH;
+    }
+
+    const elW = textW + pad * 2;
+    const fadeW = Math.max(6, Math.min(textH * 0.42, textW * 0.65));
+
+    // Apply per-word soft wipe mask template once per measured geometry
+    const geomKey = `${Math.round(elW)}:${Math.round(fadeW)}:${dimAlpha}`;
+    if (el.dataset.v12MaskKey !== geomKey) {
+      const totalAspect = 2 + fadeW / Math.max(1, elW);
+      const halfFadePct = ((fadeW / Math.max(1, elW)) / totalAspect) * 50;
+      const leftPct = (50 - halfFadePct).toFixed(2);
+      const rightPct = (50 + halfFadePct).toFixed(2);
+      const grad = `linear-gradient(to right, rgba(0,0,0,1) ${leftPct}%, rgba(0,0,0,${dimAlpha}) ${rightPct}%)`;
+      const sizeStr = `${(totalAspect * 100).toFixed(2)}% 100%`;
+      el.style.maskImage = grad;
+      el.style.webkitMaskImage = grad;
+      el.style.maskRepeat = 'no-repeat';
+      el.style.webkitMaskRepeat = 'no-repeat';
+      el.style.maskSize = sizeStr;
+      el.style.webkitMaskSize = sizeStr;
+      el.dataset.v12MaskKey = geomKey;
+    }
+
+    // Strict independent per-word progress: clamp((currentTime - word.begin) / (word.end - word.begin), 0, 1)
+    const dur = Math.max(1, w.endTime - w.startTime);
+    const p = Math.max(0, Math.min(1, (currentMs - w.startTime) / dur));
+
+    // At p=0 -> darkStart = pad (0% bright); at p=1 -> brightEnd = pad + textW (100% bright, ZERO half-lit freeze!)
+    const pos0 = pad - elW - fadeW;
+    const pos1 = p >= 1 ? 0 : -pad;
+    const posPx = p <= 0 ? pos0 : p >= 1 ? 0 : pos0 + p * (pos1 - pos0);
+    const posStr = `${posPx.toFixed(1)}px 0px`;
+    if (el.dataset.v12Pos !== posStr) {
+      el.style.maskPosition = posStr;
+      el.style.webkitMaskPosition = posStr;
+      el.dataset.v12Pos = posStr;
+    }
+
+    // Soft multi-layer text-shadow glow (zero rectangular filter/box clipping!)
+    let g = 0;
+    if (isOwnWindow && p > 0) {
+      if (p < 1) {
+        g = Math.sin(p * Math.PI * 0.5);
+      } else {
+        const afterMs = Math.max(0, currentMs - w.endTime);
+        g = Math.max(0.48, 1.0 - afterMs / 1200);
+      }
+      g *= glowScale;
+    }
+
+    const qGlow = Math.round(g * 20); // Quantize to 5% steps to keep DOM writes minimal
+    const glowKey = String(qGlow);
+    if (el.dataset.v12Glow !== glowKey) {
+      el.dataset.v12Glow = glowKey;
+      if (qGlow <= 0) {
+        el.style.textShadow = '';
+      } else {
+        const gf = qGlow / 20;
+        const a1 = (0.42 * gf).toFixed(3);
+        const a2 = (0.18 * gf).toFixed(3);
+        el.style.textShadow =
+          `0 0 8px rgba(255,255,255,${a1}), ` +
+          `0 0 22px rgba(255,255,255,${a2}), ` +
+          `0 2px var(--shadow-blur) rgba(0,0,0,var(--shadow-alpha))`;
+      }
+    }
+  }
+}
+
 /**
  * Dual-Mode Lyrics Stage (v1.2):
- *   - Disables AMLL's oversensitive AutoSeekDetection & enforces strict monotonic clock advancement
- *     with smooth rate-slewing during continuous playback so interlude dots (...) NEVER flicker!
- *   - Supports automatic screen-side mirror alignment:
- *       Left half  -> Main left, Sub/BG/Duet right
- *       Right half -> Main right, Sub/BG/Duet left
+ *   - Fluid mode: @applemusic-like-lyrics/core DomLyricPlayer + deterministic per-word concurrent driver
+ *     (eliminates single-word half-lit freezes, overlapping main/sub preemption & rectangular glow clipping).
+ *   - Smooth mode: Low-load zero-blur multi-line concurrent view.
  */
 export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyrics }) => {
   const isFluid = config.animationMode !== 'smooth';
@@ -29,13 +199,10 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<LyricPlayer | null>(null);
 
-  // Smooth, strictly-monotonic internal clock driven by SMTC anchors
   const clockRef = useRef({
     songKey: '',
     isPlaying: false,
-    // Running display clock (ms, excluding user offset)
     displayPosMs: 0,
-    // Target anchor from SMTC
     targetP0Ms: 0,
     targetAnchorUnixMs: 0,
     durationMs: 0,
@@ -51,11 +218,16 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     if (!host) return;
 
     const player = new LyricPlayer();
-    player.setWordFadeWidth(0.5);
+    // Disable AMLL's coupled Web Animations mask so our deterministic per-word driver owns word progress
+    (player as unknown as { supportMaskImage: boolean }).supportMaskImage = false;
+    if (typeof (player as unknown as { setLyricProcessConfig?: (cfg: Record<string, boolean>) => void }).setLyricProcessConfig === 'function') {
+      (player as unknown as { setLyricProcessConfig: (cfg: Record<string, boolean>) => void }).setLyricProcessConfig({
+        cleanUnintentionalOverlaps: false,
+      });
+    }
+    player.setWordFadeWidth(0.45);
     player.setAlignAnchor('center');
     player.setAlignPosition(0.36);
-    // CRITICAL v1.2 FIX: Disable AMLL's auto-seek heuristic so tiny timer/IPC variance
-    // never triggers false LayoutReason.Seek (resetInterlude: true) and interlude dot flickering!
     player.setEnableAutoSeekDetection(false);
     player.setEnableBlur(config.enableBlurDepth);
     player.setEnableSpring(config.enableSpring);
@@ -82,11 +254,9 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
         if (clk.pendingSeek) {
           clk.displayPosMs = targetNow;
         } else {
-          // Advance display clock smoothly while gently slewing toward targetNow without EVER stepping backward
           const error = targetNow - clk.displayPosMs;
           let step = delta;
           if (Math.abs(error) > 25) {
-            // Slew smoothly: speed up up to +15% if behind, slow down to 85% if ahead (strictly >= 0!)
             const rate = Math.max(0.85, Math.min(1.15, 1 + error / 900));
             step = delta * rate;
           }
@@ -100,8 +270,6 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
 
       let effectiveMs = Math.max(0, clk.displayPosMs + clk.offsetMs);
 
-      // Strict monotonic guard during continuous playback: never push a backward timestamp to AMLL
-      // unless this is a genuine seek/offset adjustment (backward push unconditionally resets AMLL interludes!).
       if (!clk.pendingSeek && clk.isPlaying && clk.lastPushedMs >= 0 && effectiveMs < clk.lastPushedMs) {
         effectiveMs = clk.lastPushedMs;
       }
@@ -114,6 +282,20 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
       }
 
       player.update(delta);
+
+      // Drive every active/visible mainLine & bgLine independently on every frame (zero half-lit freeze!)
+      const groups = (player as unknown as { currentLyricGroups?: InternalAmllGroup[] }).currentLyricGroups;
+      if (groups && groups.length > 0) {
+        for (let i = 0; i < groups.length; i++) {
+          const grp = groups[i];
+          if (!grp.element || !grp.element.isConnected) continue;
+          driveLineWordsConcurrent(grp.mainLine, effectiveMs, grp.isActive, !!grp.mainLine?.lyricLine?.isDuet);
+          if (grp.bgLine) {
+            driveLineWordsConcurrent(grp.bgLine, effectiveMs, grp.isActive, true);
+          }
+        }
+      }
+
       rafId = requestAnimationFrame(tick);
     };
 
@@ -121,7 +303,11 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
 
     return () => {
       cancelAnimationFrame(rafId);
-      player.dispose();
+      try {
+        player.dispose();
+      } catch {
+        // Ignore cleanup errors
+      }
       playerRef.current = null;
       host.innerHTML = '';
     };
@@ -179,7 +365,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
     }
   }, [playback, isFluid]);
 
-  // 4. Sync user global + per-song timing offset (trigger gentle seek only when user actively changes offset)
+  // 4. Sync user global + per-song timing offset
   useEffect(() => {
     const songKey = playback?.songKey || '';
     const songOffset = songKey ? config.songOffsetsMs[songKey] || 0 : 0;
@@ -233,6 +419,8 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({ config, playback, lyri
       player.setLyricLines(amllLines, initialTime);
       clk.lastPushedMs = initialTime;
       clk.pendingSeek = false;
+      if (clk.isPlaying) player.resume();
+      else player.pause();
       player.update(0);
     } catch (err) {
       console.error('[LyricsStage] setLyricLines failed:', err);

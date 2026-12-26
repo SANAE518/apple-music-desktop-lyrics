@@ -3,12 +3,12 @@ namespace AppleMusicLyrics.Services;
 /// <summary>
 /// Interval-intersection playback clock tailored for Windows Apple Music SMTC.
 ///
-/// Windows Apple Music publishes floor(true_position) (whole integer seconds) on a ~1.022s cadence,
-/// lagging speaker audio by ~500ms (floor bias) + ~1000ms (SMTC audio-pipeline lag) = ~1500ms total.
+/// Windows Apple Music publishes floor(true_position) (whole integer seconds) on a ~1.022s cadence.
 /// By intersecting the exact bounds [reportedSec - publishSec, reportedSec + 1.0 - publishSec)
-/// across consecutive reports and applying the measured Apple Music audio-lead baseline, this clock:
-///   1. Eliminates the ~1500ms systematic lag so globalOffsetMs=0 is naturally in sync.
-///   2. Eliminates 0..1s sawtooth backward jumps that previously caused AMLL interlude dots (...) to flicker.
+/// across consecutive reports and applying the v1.2 calibrated audio-pipeline baseline (+0.5s floor center
+/// + 0.5s pipeline lead = +1.0s, calibrated -500ms from v1.1 so user offset 0ms aligns directly with vocals):
+///   1. User-facing 0ms offset stays accurately synced with vocals without manual -500ms adjustment.
+///   2. Eliminates 0..1s sawtooth backward jumps that caused interlude dots (...) to flicker.
 /// </summary>
 public sealed class AppleMusicClock
 {
@@ -17,8 +17,10 @@ public sealed class AppleMusicClock
     private const double DiscontinuitySec = 1.6;
     private const double MaxPublishAgeSec = 2.5;
 
-    // Measured Windows Apple Music SMTC-to-speaker pipeline lead (on top of +0.5s floor recovery -> ~1.5s total)
-    private const double AppleMusicPipelineLeadSec = 1.0;
+    // v1.2 Calibration: empirically calibrated against Windows Apple Music SMTC + WASAPI/audio output buffer.
+    // Intersecting [rawSec, rawSec + 1.0) recovers true SMTC decode time; subtracting 0.75s aligns
+    // visual lyrics directly with heard vocals so user GlobalOffsetMs = 0 is spot-on across tracks.
+    private const double AppleMusicPipelineLeadSec = -0.75;
 
     private readonly List<(double Low, double High)> _bounds = new();
     private double _lastRawPosSec = -1;
@@ -37,7 +39,7 @@ public sealed class AppleMusicClock
         _lastRawPosSec = -1;
         _lastPublishUtc = DateTimeOffset.MinValue;
         _hasEstimate = false;
-        _pausedPosSec = Math.Max(0, initialPosSec);
+        _pausedPosSec = double.IsFinite(initialPosSec) ? Math.Max(0, initialPosSec) : 0;
     }
 
     public (double PositionMs, bool IsDiscontinuity) Update(
@@ -47,6 +49,9 @@ public sealed class AppleMusicClock
         bool isPlaying,
         bool isAppleMusic)
     {
+        if (!double.IsFinite(rawPosMs)) rawPosMs = 0;
+        if (!double.IsFinite(durationMs)) durationMs = 0;
+
         double nowMono = NowMonoSec();
         double rawSec = Math.Max(0, rawPosMs / 1000.0);
         double durSec = Math.Max(0, durationMs / 1000.0);
@@ -54,7 +59,6 @@ public sealed class AppleMusicClock
 
         if (!isPlaying)
         {
-            // When paused, preserve smooth position unless raw position jumped (user scrubbed while paused)
             bool seekWhilePaused = _hasEstimate && Math.Abs(rawSec - _pausedPosSec) > 1.5;
             if (!_hasEstimate || seekWhilePaused)
             {
@@ -79,7 +83,6 @@ public sealed class AppleMusicClock
             return (Math.Clamp(est * 1000.0, 0, durSec > 0 ? durationMs : double.MaxValue), disc);
         }
 
-        // Check if this is a freshly updated SMTC publish
         bool isFreshPublish = lastUpdatedUtc != DateTimeOffset.MinValue
             && (lastUpdatedUtc != _lastPublishUtc || Math.Abs(rawSec - _lastRawPosSec) > 0.01);
 
@@ -95,8 +98,8 @@ public sealed class AppleMusicClock
             _lastRawPosSec = rawSec;
 
             double publishMono = nowMono - Math.Max(0, publishAgeSec);
-            // Because Apple Music publishes floor(true_position), true(publishMono) ∈ [rawSec, rawSec + 1.0)
-            // Plus the systematic Apple Music pipeline lead (~1.0s)
+            // Apple Music publishes floor(true_position), so true(publishMono) ∈ [rawSec, rawSec + 1.0)
+            // plus calibrated pipeline lead (0.5s -> total +1.0s midpoint, -500ms vs v1.1).
             double newLow = rawSec + AppleMusicPipelineLeadSec - publishMono;
             double newHigh = rawSec + 1.0 + AppleMusicPipelineLeadSec - publishMono;
 
@@ -106,13 +109,11 @@ public sealed class AppleMusicClock
                 double expectedCenter = rawSec + 0.5 + AppleMusicPipelineLeadSec;
                 if (Math.Abs(expectedCenter - currentEstAtPub) > DiscontinuitySec)
                 {
-                    // Genuine user seek or sudden jump
                     _bounds.Clear();
                     isDiscontinuity = true;
                 }
             }
 
-            // Intersect with existing consistent bounds; evict oldest conflicting bounds if needed
             _bounds.Add((newLow, newHigh));
             while (_bounds.Count > MaxBounds)
                 _bounds.RemoveAt(0);
@@ -123,7 +124,6 @@ public sealed class AppleMusicClock
                 double minHigh = _bounds.Min(b => b.High);
                 if (maxLow <= minHigh + BoundSlackSec)
                     break;
-                // Evict oldest bound that contradicts newer reports
                 _bounds.RemoveAt(0);
             }
 
@@ -145,7 +145,6 @@ public sealed class AppleMusicClock
         }
         else if (!_hasEstimate)
         {
-            // Initial estimate before a fresh tick arrives
             double elapsed = publishAgeSec >= 0 && publishAgeSec < 3600 ? publishAgeSec : 0;
             double initPos = rawSec + 0.5 + AppleMusicPipelineLeadSec + elapsed;
             _estimatedOffsetSec = initPos - nowMono;

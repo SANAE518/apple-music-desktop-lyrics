@@ -2,7 +2,7 @@ namespace AppleMusicLyrics.Models;
 
 public sealed class AppConfig
 {
-    public int ConfigVersion { get; set; } = 3;
+    public int ConfigVersion { get; set; } = 5;
 
     // Layout: "dock-left" | "dock-right" | "floating"
     public string LayoutMode { get; set; } = "dock-right";
@@ -13,7 +13,7 @@ public sealed class AppConfig
     // Dock width as percentage of monitor width (18 - 35, default 24)
     public double DockWidthPercent { get; set; } = 24.0;
 
-    // Floating window geometry & monitor/DPI memory
+    // Floating window geometry & monitor/DPI memory (min 260x240)
     public int FloatingX { get; set; } = 100;
     public int FloatingY { get; set; } = 80;
     public int FloatingWidth { get; set; } = 460;
@@ -26,27 +26,32 @@ public sealed class AppConfig
     public bool ClickThrough { get; set; } = false;
     public bool AutoStart { get; set; } = false;
 
-    // Backdrop style (5 TranslucentTB-inspired states):
-    // "normal" | "clear" | "opaque" | "blur" | "acrylic"
+    // Backdrop style: "normal" | "clear" | "opaque" | "blur" | "acrylic"
     public string BackdropStyle { get; set; } = "normal";
 
     // ARGB tint color per mode (e.g. "#CC18181C")
     public string NormalColor { get; set; } = "#CC18181C";
     public string ClearColor { get; set; } = "#00000000";
     public string OpaqueColor { get; set; } = "#FF18181C";
-    public string BlurColor { get; set; } = "#5518181E";
+    public string BlurColor { get; set; } = "#2418181E";
     public string AcrylicColor { get; set; } = "#781A1A22";
 
-    // v1.1: Main window strictly enforces sharp square corners (0px)
+    // v1.2: System accent sync & 5-slot FIFO custom color palette
+    public bool UseSystemAccent { get; set; } = false;
+    public string SystemAccentHex { get; set; } = "#FA243C";
+    public List<string> CustomColorSlots { get; set; } = ["", "", "", "", ""];
+    public int CustomColorSlotCursor { get; set; } = 0;
+
+    // Strictly sharp square outer corners (0px)
     public int CornerRadius { get; set; } = 0;
 
     // Visual tuning
     public double TextShadowIntensity { get; set; } = 0.75; // 0.0 - 1.5
     public int FontSize { get; set; } = 26;                // 16 - 42 px
 
-    // v1.1 Dual Animation Mode:
-    // "fluid"  = Apple Music 流体动效 (AMLL word gradient, glow, depth blur, spring scroll)
-    // "smooth" = 正常平稳切换 (低负载无跳动、无模糊、无弹簧弹跳)
+    // Dual Animation Mode:
+    // "fluid"  = Apple Music 流体动效
+    // "smooth" = 正常平稳切换 (低负载无跳动)
     public string AnimationMode { get; set; } = "fluid";
 
     public bool EnableBlurDepth { get; set; } = true;
@@ -61,13 +66,16 @@ public sealed class AppConfig
     public bool AutoRomajiFallback { get; set; } = true;
     public bool EnableOnlineComplement { get; set; } = true;
 
-    // v1.2 Timing offset (ms): AppleMusicClock now natively compensates the ~1500ms floor+pipeline lag,
-    // so user-facing GlobalOffsetMs cleanly defaults to 0ms.
+    // v1.2 Timing offset (ms): calibrated by -500ms relative to v1.1 so 0ms aligns directly with vocals.
+    // Slider range: -3000ms .. +3000ms (step 50ms)
     public int GlobalOffsetMs { get; set; } = 0;
     public Dictionary<string, int> SongOffsetsMs { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     // Remembered manual lyric overrides keyed by normalized "title|artist"
     public Dictionary<string, ManualOverrideRef> ManualOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    // Runtime-only indicator (never stores actual secret token inside config.json)
+    public bool HasAppleMusicToken { get; set; } = false;
 
     public string GetActiveArgb() => BackdropStyle switch
     {
@@ -77,6 +85,22 @@ public sealed class AppConfig
         "acrylic" => AcrylicColor,
         _ => NormalColor
     };
+
+    /// <summary>
+    /// Returns the effective ARGB color applied to the backdrop.
+    /// When UseSystemAccent is enabled (for opaque / blur / acrylic), uses Windows accent RGB with current Alpha.
+    /// </summary>
+    public string GetEffectiveArgb()
+    {
+        var raw = GetActiveArgb();
+        if (!UseSystemAccent || BackdropStyle is "normal" or "clear")
+            return raw;
+
+        var (a, _, _, _) = Native.Win32Interop.ParseArgbHex(raw);
+        var (_, sr, sg, sb) = Native.Win32Interop.ParseArgbHex(SystemAccentHex);
+        if (BackdropStyle == "opaque") a = 0xFF;
+        return $"#{a:X2}{sr:X2}{sg:X2}{sb:X2}";
+    }
 
     public void SetActiveArgb(string argb)
     {
@@ -88,6 +112,38 @@ public sealed class AppConfig
             case "acrylic": AcrylicColor = argb; break;
             default: NormalColor = argb; break;
         }
+    }
+
+    public void EnsureColorSlotsNormalized()
+    {
+        CustomColorSlots ??= new List<string>();
+        while (CustomColorSlots.Count < 5) CustomColorSlots.Add(string.Empty);
+        if (CustomColorSlots.Count > 5) CustomColorSlots = CustomColorSlots.Take(5).ToList();
+        if (CustomColorSlotCursor < 0 || CustomColorSlotCursor >= 5) CustomColorSlotCursor = 0;
+    }
+
+    public void SaveCustomColorSlot(string hexRgb)
+    {
+        EnsureColorSlotsNormalized();
+        var clean = hexRgb.Trim().TrimStart('#').ToUpperInvariant();
+        if (clean.Length == 8) clean = clean[2..];
+        if (clean.Length != 6) return;
+        string normalized = "#" + clean;
+
+        // Avoid duplicating an already saved exact color
+        if (CustomColorSlots.Any(s => string.Equals(s, normalized, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        int emptyIdx = CustomColorSlots.FindIndex(string.IsNullOrWhiteSpace);
+        if (emptyIdx >= 0)
+        {
+            CustomColorSlots[emptyIdx] = normalized;
+            return;
+        }
+
+        // All 5 slots full -> FIFO overwrite oldest slot
+        CustomColorSlots[CustomColorSlotCursor] = normalized;
+        CustomColorSlotCursor = (CustomColorSlotCursor + 1) % 5;
     }
 }
 

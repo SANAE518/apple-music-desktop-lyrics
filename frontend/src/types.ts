@@ -24,6 +24,10 @@ export interface AppConfig {
   opaqueColor: string;
   blurColor: string;
   acrylicColor: string;
+  useSystemAccent: boolean;
+  systemAccentHex: string;
+  customColorSlots: string[];
+  customColorSlotCursor: number;
   cornerRadius: number;
   textShadowIntensity: number;
   fontSize: number;
@@ -38,6 +42,12 @@ export interface AppConfig {
   enableOnlineComplement: boolean;
   globalOffsetMs: number;
   songOffsetsMs: Record<string, number>;
+  hasAppleMusicToken?: boolean;
+}
+
+export interface CacheStats {
+  cacheBytes: number;
+  backupCount: number;
 }
 
 export interface PlaybackSnapshot {
@@ -106,7 +116,7 @@ export interface LyricSearchCandidate {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  configVersion: 3,
+  configVersion: 5,
   layoutMode: 'dock-right',
   screenSide: 'right',
   dockWidthPercent: 24,
@@ -123,8 +133,12 @@ export const DEFAULT_CONFIG: AppConfig = {
   normalColor: '#CC18181C',
   clearColor: '#00000000',
   opaqueColor: '#FF18181C',
-  blurColor: '#5518181E',
+  blurColor: '#2418181E',
   acrylicColor: '#781A1A22',
+  useSystemAccent: false,
+  systemAccentHex: '#FA243C',
+  customColorSlots: ['', '', '', '', ''],
+  customColorSlotCursor: 0,
   cornerRadius: 0,
   textShadowIntensity: 0.75,
   fontSize: 26,
@@ -139,6 +153,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   enableOnlineComplement: true,
   globalOffsetMs: 0,
   songOffsetsMs: {},
+  hasAppleMusicToken: false,
 };
 
 export function resolveEffectiveAlign(cfg: AppConfig): 'left' | 'center' | 'right' {
@@ -160,6 +175,17 @@ export function getActiveArgb(cfg: AppConfig): string {
   }
 }
 
+export function getEffectiveArgb(cfg: AppConfig): string {
+  const raw = getActiveArgb(cfg);
+  if (!cfg.useSystemAccent || cfg.backdropStyle === 'normal' || cfg.backdropStyle === 'clear') {
+    return raw;
+  }
+  const { alpha255 } = argbHexToRgba(raw);
+  const sysRgb = (cfg.systemAccentHex || '#0078D4').replace('#', '').slice(0, 6);
+  const a = cfg.backdropStyle === 'opaque' ? 255 : alpha255;
+  return rgbaToArgbHex('#' + sysRgb, a);
+}
+
 export function argbHexToRgba(hex: string): { r: number; g: number; b: number; a: number; hexRgb: string; alpha255: number } {
   const clean = (hex || '#CC18181C').replace('#', '').trim();
   let a = 204, r = 24, g = 24, b = 28;
@@ -174,7 +200,11 @@ export function argbHexToRgba(hex: string): { r: number; g: number; b: number; a
     g = parseInt(clean.slice(2, 4), 16);
     b = parseInt(clean.slice(4, 6), 16);
   }
-  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0').toUpperCase();
+  if (!Number.isFinite(a)) a = 204;
+  if (!Number.isFinite(r)) r = 24;
+  if (!Number.isFinite(g)) g = 24;
+  if (!Number.isFinite(b)) b = 28;
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0').toUpperCase();
   return {
     r, g, b,
     a: +(a / 255).toFixed(3),
@@ -187,4 +217,11 @@ export function rgbaToArgbHex(hexRgb: string, alpha255: number): string {
   const rgb = hexRgb.replace('#', '').padStart(6, '0').slice(0, 6).toUpperCase();
   const a = Math.max(0, Math.min(255, Math.round(alpha255))).toString(16).padStart(2, '0').toUpperCase();
   return `#${a}${rgb}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }

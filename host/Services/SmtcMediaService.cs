@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using AppleMusicLyrics.Models;
 using Windows.Media.Control;
@@ -5,6 +6,10 @@ using Windows.Storage.Streams;
 
 namespace AppleMusicLyrics.Services;
 
+/// <summary>
+/// v1.2 hardened WinRT SMTC listener with COM fault recovery, auto-reconnect when Apple Music
+/// restarts or audio output devices switch, and disposal-safe synchronization.
+/// </summary>
 public sealed class SmtcMediaService : IDisposable
 {
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
@@ -12,7 +17,8 @@ public sealed class SmtcMediaService : IDisposable
     private System.Threading.Timer? _pollTimer;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private readonly AppleMusicClock _clock = new();
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _consecutiveComFailures;
 
     private string _lastSongKey = string.Empty;
     private string? _cachedCoverDataUrl;
@@ -29,67 +35,129 @@ public sealed class SmtcMediaService : IDisposable
 
     public async Task StartAsync()
     {
-        try
-        {
-            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-            _manager.SessionsChanged += OnSessionsChanged;
-            _manager.CurrentSessionChanged += OnCurrentSessionChanged;
-            await RefreshSessionBindingAsync();
-        }
-        catch { }
+        if (_disposed) return;
+        await AcquireManagerAsync();
+        await RefreshSessionBindingAsync();
 
-        // 300ms lightweight heartbeat keeps track switches, cover refreshes & smooth clock locked
-        _pollTimer = new System.Threading.Timer(async _ =>
+        // 300ms lightweight heartbeat keeps track switches, cover refreshes & COM reconnects reliable
+        _pollTimer = new System.Threading.Timer(_ =>
         {
             if (_disposed) return;
-            await SafePollAsync();
+            _ = SafePollAsync();
         }, null, 250, 300);
     }
 
+    private async Task AcquireManagerAsync()
+    {
+        if (_disposed) return;
+        try
+        {
+            DetachManager();
+            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            if (_manager is not null)
+            {
+                _manager.SessionsChanged += OnSessionsChanged;
+                _manager.CurrentSessionChanged += OnCurrentSessionChanged;
+                _consecutiveComFailures = 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log($"SMTC RequestAsync error: {ex.Message}");
+            _manager = null;
+        }
+    }
+
+    private void DetachManager()
+    {
+        if (_manager is null) return;
+        try
+        {
+            _manager.SessionsChanged -= OnSessionsChanged;
+            _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
+        }
+        catch { }
+        _manager = null;
+    }
+
     private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
-        => _ = Task.Run(RefreshSessionBindingAsync);
+    {
+        if (!_disposed) _ = Task.Run(RefreshSessionBindingAsync);
+    }
 
     private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
-        => _ = Task.Run(RefreshSessionBindingAsync);
+    {
+        if (!_disposed) _ = Task.Run(RefreshSessionBindingAsync);
+    }
 
     private async Task SafePollAsync()
     {
-        if (!await _syncLock.WaitAsync(0)) return;
+        if (_disposed) return;
+        bool acquired = false;
         try
         {
-            if (_manager is null)
+            acquired = await _syncLock.WaitAsync(0);
+            if (!acquired || _disposed) return;
+
+            if (_manager is null || _consecutiveComFailures >= 3)
             {
-                try
-                {
-                    _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-                    _manager.SessionsChanged += OnSessionsChanged;
-                    _manager.CurrentSessionChanged += OnCurrentSessionChanged;
-                }
-                catch { return; }
+                await AcquireManagerAsync();
+                if (_manager is null) return;
             }
 
             await RefreshSessionBindingCoreAsync();
             await EmitCurrentSnapshotCoreAsync(forceEmit: false, forceCheckCover: false);
+            _consecutiveComFailures = 0;
         }
-        catch { }
+        catch (COMException ex)
+        {
+            _consecutiveComFailures++;
+            AppLogger.Log($"SMTC COMException ({_consecutiveComFailures}): 0x{ex.HResult:X8}");
+            DetachSession(_currentSession);
+            _currentSession = null;
+            if (_consecutiveComFailures >= 3) DetachManager();
+        }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Log($"SMTC SafePoll error: {ex.Message}");
+        }
         finally
         {
-            _syncLock.Release();
+            if (acquired && !_disposed)
+            {
+                try { _syncLock.Release(); } catch { }
+            }
         }
     }
 
     private async Task RefreshSessionBindingAsync()
     {
-        await _syncLock.WaitAsync();
+        if (_disposed) return;
+        bool acquired = false;
         try
         {
+            await _syncLock.WaitAsync();
+            acquired = true;
+            if (_disposed) return;
+            if (_manager is null) await AcquireManagerAsync();
             await RefreshSessionBindingCoreAsync();
             await EmitCurrentSnapshotCoreAsync(forceEmit: true, forceCheckCover: true);
         }
+        catch (COMException)
+        {
+            _consecutiveComFailures++;
+            DetachSession(_currentSession);
+            _currentSession = null;
+        }
+        catch (ObjectDisposedException) { }
         catch { }
         finally
         {
-            _syncLock.Release();
+            if (acquired && !_disposed)
+            {
+                try { _syncLock.Release(); } catch { }
+            }
         }
     }
 
@@ -98,19 +166,30 @@ public sealed class SmtcMediaService : IDisposable
         if (_manager is null) return Task.CompletedTask;
 
         GlobalSystemMediaTransportControlsSession? chosen = null;
-        var sessions = _manager.GetSessions();
-
-        foreach (var s in sessions)
+        IReadOnlyList<GlobalSystemMediaTransportControlsSession>? sessions = null;
+        try
         {
-            if (IsAppleMusicAppId(s.SourceAppUserModelId ?? string.Empty))
+            sessions = _manager.GetSessions();
+        }
+        catch (COMException)
+        {
+            throw;
+        }
+
+        if (sessions is not null)
+        {
+            foreach (var s in sessions)
             {
-                chosen = s;
-                break;
+                if (IsAppleMusicAppId(s.SourceAppUserModelId ?? string.Empty))
+                {
+                    chosen = s;
+                    break;
+                }
             }
         }
 
         chosen ??= _manager.GetCurrentSession();
-        if (chosen is null && sessions.Count > 0)
+        if (chosen is null && sessions is { Count: > 0 })
             chosen = sessions[0];
 
         if (!ReferenceEquals(_currentSession, chosen))
@@ -127,9 +206,13 @@ public sealed class SmtcMediaService : IDisposable
     private void AttachSession(GlobalSystemMediaTransportControlsSession? session)
     {
         if (session is null) return;
-        session.MediaPropertiesChanged += OnMediaPropertiesChanged;
-        session.PlaybackInfoChanged += OnPlaybackInfoChanged;
-        session.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        try
+        {
+            session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+            session.PlaybackInfoChanged += OnPlaybackInfoChanged;
+            session.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
+        }
+        catch { }
     }
 
     private void DetachSession(GlobalSystemMediaTransportControlsSession? session)
@@ -145,40 +228,72 @@ public sealed class SmtcMediaService : IDisposable
     }
 
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: true));
+    {
+        if (!_disposed) _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: true));
+    }
 
     private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: false));
+    {
+        if (!_disposed) _ = Task.Run(() => HandleSessionEventAsync(forceEmit: true, forceCheckCover: false));
+    }
 
     private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
-        => _ = Task.Run(() => HandleSessionEventAsync(forceEmit: false, forceCheckCover: false));
+    {
+        if (!_disposed) _ = Task.Run(() => HandleSessionEventAsync(forceEmit: false, forceCheckCover: false));
+    }
 
     private async Task HandleSessionEventAsync(bool forceEmit, bool forceCheckCover)
     {
-        await _syncLock.WaitAsync();
+        if (_disposed) return;
+        bool acquired = false;
         try
         {
+            await _syncLock.WaitAsync();
+            acquired = true;
+            if (_disposed) return;
             await EmitCurrentSnapshotCoreAsync(forceEmit, forceCheckCover);
         }
+        catch (COMException)
+        {
+            _consecutiveComFailures++;
+            DetachSession(_currentSession);
+            _currentSession = null;
+        }
+        catch (ObjectDisposedException) { }
         catch { }
         finally
         {
-            _syncLock.Release();
+            if (acquired && !_disposed)
+            {
+                try { _syncLock.Release(); } catch { }
+            }
         }
     }
 
     public async Task<PlaybackSnapshot> ForceRefreshAsync()
     {
-        await _syncLock.WaitAsync();
+        if (_disposed) return _lastSnapshot;
+        bool acquired = false;
         try
         {
+            await _syncLock.WaitAsync();
+            acquired = true;
+            if (_disposed) return _lastSnapshot;
+            if (_manager is null) await AcquireManagerAsync();
             await RefreshSessionBindingCoreAsync();
             await EmitCurrentSnapshotCoreAsync(forceEmit: true, forceCheckCover: true);
             return _lastSnapshot;
         }
+        catch
+        {
+            return _lastSnapshot;
+        }
         finally
         {
-            _syncLock.Release();
+            if (acquired && !_disposed)
+            {
+                try { _syncLock.Release(); } catch { }
+            }
         }
     }
 
@@ -211,6 +326,10 @@ public sealed class SmtcMediaService : IDisposable
         {
             mediaProps = await _currentSession.TryGetMediaPropertiesAsync();
         }
+        catch (COMException)
+        {
+            throw;
+        }
         catch { }
 
         string title = (mediaProps?.Title ?? string.Empty).Trim();
@@ -229,9 +348,9 @@ public sealed class SmtcMediaService : IDisposable
         var status = playbackInfo?.PlaybackStatus ?? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
         bool isPlaying = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
-        double durationMs = Math.Max(0, (timeline.EndTime - timeline.StartTime).TotalMilliseconds);
-        double rawPosMs = Math.Max(0, (timeline.Position - timeline.StartTime).TotalMilliseconds);
-        var lastUpdatedUtc = timeline.LastUpdatedTime != DateTimeOffset.MinValue
+        double durationMs = timeline is not null ? Math.Max(0, (timeline.EndTime - timeline.StartTime).TotalMilliseconds) : 0;
+        double rawPosMs = timeline is not null ? Math.Max(0, (timeline.Position - timeline.StartTime).TotalMilliseconds) : 0;
+        var lastUpdatedUtc = timeline is not null && timeline.LastUpdatedTime != DateTimeOffset.MinValue
             ? timeline.LastUpdatedTime.ToUniversalTime()
             : DateTimeOffset.MinValue;
 
@@ -240,7 +359,6 @@ public sealed class SmtcMediaService : IDisposable
 
         if (isNewTrack)
         {
-            // Save previous track's cover hash so we NEVER lock in Windows Apple Music's delayed stale thumbnail!
             _previousSongCoverHash = _cachedCoverHash;
             _cachedCoverDataUrl = null;
             _cachedCoverHash = null;
@@ -251,8 +369,6 @@ public sealed class SmtcMediaService : IDisposable
 
         var (livePosMs, isDiscontinuity) = _clock.Update(rawPosMs, durationMs, lastUpdatedUtc, isPlaying, isAppleMusic);
 
-        // Cover art resolution with stale-thumbnail rejection & late-arrival retry:
-        // Windows Apple Music often updates Title before Thumbnail by 0.5-2.0s.
         bool coverChanged = false;
         double secsSinceSwitch = _trackChangedAtUtc != DateTimeOffset.MinValue
             ? (nowUtc - _trackChangedAtUtc).TotalSeconds
@@ -271,8 +387,6 @@ public sealed class SmtcMediaService : IDisposable
                 bool matchesPreviousTrack = !string.IsNullOrEmpty(_previousSongCoverHash)
                     && string.Equals(thumb.Value.Hash, _previousSongCoverHash, StringComparison.Ordinal);
 
-                // If hash differs from previous track -> definitely the new track's real artwork!
-                // If hash STILL equals previous track after 2.5s -> likely two consecutive tracks from the same album.
                 if (!matchesPreviousTrack || secsSinceSwitch >= 2.5)
                 {
                     if (!string.Equals(thumb.Value.Hash, _cachedCoverHash, StringComparison.Ordinal))
@@ -308,7 +422,6 @@ public sealed class SmtcMediaService : IDisposable
             CoverDataUrl = _cachedCoverDataUrl
         };
 
-        // Only emit timeline resync on meaningful changes (eliminates noisy backward floor-timer updates!)
         double predictedPrevPos = _lastSnapshot.PositionMs;
         if (_lastSnapshot.IsPlaying)
             predictedPrevPos += Math.Max(0, nowUnixMs - _lastSnapshot.AnchorUnixMs);
@@ -379,18 +492,12 @@ public sealed class SmtcMediaService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true;
-        _pollTimer?.Dispose();
+        try { _pollTimer?.Dispose(); } catch { }
         DetachSession(_currentSession);
-        if (_manager is not null)
-        {
-            try
-            {
-                _manager.SessionsChanged -= OnSessionsChanged;
-                _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
-            }
-            catch { }
-        }
-        _syncLock.Dispose();
+        _currentSession = null;
+        DetachManager();
+        try { _syncLock.Dispose(); } catch { }
     }
 }

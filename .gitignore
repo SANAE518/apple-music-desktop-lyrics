@@ -4,15 +4,36 @@ frontend/dist/
 frontend/public/dict/
 *.local
 
-# .NET / Host build outputs
+# .NET / Host build & publish outputs
 host/bin/
 host/obj/
 host/wwwroot/
+host/Assets/wwwroot.zip
+dist/
+publish/
 .vs/
 *.user
 *.suo
 
-# Logs & OS artifacts
+# Runtime data, backups, logs & secrets
+backups/
+logs/
+secrets.json
+dev-token.json
+catalog-cache.json
 *.log
+
+# Certificates & private keys
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.snk
+
+# Release verification artifacts (uploaded to GitHub Releases)
+SHA256SUMS.txt
+
+# OS artifacts
 .DS_Store
 Thumbs.db

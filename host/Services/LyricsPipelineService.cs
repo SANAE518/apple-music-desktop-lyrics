@@ -1,37 +1,108 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using AppleMusicLyrics.Models;
 
 namespace AppleMusicLyrics.Services;
 
 /// <summary>
-/// v1.1 SMTC-Triggered Multi-Source Concurrent Lyrics Pipeline:
-///   1. Instant check of verified local Apple Music cache (0ms, never blocks or returns stale track).
-///   2. Immediately launches NetEase / QQ Music / LRCLIB + Apple Cache Verification + AMLL-DB in parallel
-///      at track-change moment — zero dependency on manually opening Apple Music's lyrics panel!
-///   3. Pushes fastest valid lyrics + Chinese translation to UI within ~1-2s.
-///   4. Silently hot-upgrades to official word-level Apple TTML / AMLL-DB when verified or written later.
-///   5. Marks NeedsRomajiFallback=true for offline Kuroshiro + Kuromoji Japanese romaji generation.
+/// v1.2 Multi-Source Concurrent Lyrics Pipeline:
+///   1. Instant check of verified local Apple Music cache + app disk lyrics cache (0ms).
+///   2. Immediately launches Direct Apple Music Official API (when configured) + AMLL-DB +
+///      NetEase / QQ Music / LRCLIB concurrently at t=0ms on track switch — zero need to click
+///      Apple Music's lyrics panel!
+///   3. Pushes fastest valid lyrics + Chinese translation to UI within 1–2s, silently hot-upgrades
+///      to word-level official TTML when available.
+///   4. Strictly filters manual search results (no unrelated historical Apple cache pollution).
+///   5. Supports disk cache size reporting and safe Clear Cache without touching core settings.
 /// </summary>
 public sealed class LyricsPipelineService
 {
+    private static readonly JsonSerializerOptions CacheJsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
     private readonly AppleMusicCacheService _cache;
+    private readonly AppleMusicApiService _appleApi;
     private readonly OnlineLyricsService _online;
     private readonly ConfigStore _configStore;
     private readonly ConcurrentDictionary<string, LyricDocumentDto> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string _diskLyricsDir;
 
-    public LyricsPipelineService(AppleMusicCacheService cache, OnlineLyricsService online, ConfigStore configStore)
+    public LyricsPipelineService(
+        AppleMusicCacheService cache,
+        AppleMusicApiService appleApi,
+        OnlineLyricsService online,
+        ConfigStore configStore)
     {
         _cache = cache;
+        _appleApi = appleApi;
         _online = online;
         _configStore = configStore;
+        _diskLyricsDir = Path.Combine(configStore.AppDataDirectory, "lyrics-cache");
+        try { Directory.CreateDirectory(_diskLyricsDir); } catch { }
     }
 
     public void InvalidateCache(string? songKey = null)
     {
         if (string.IsNullOrWhiteSpace(songKey))
+        {
             _memoryCache.Clear();
+        }
         else
+        {
             _memoryCache.TryRemove(songKey, out _);
+            try
+            {
+                var p = GetDiskCacheFilePath(songKey);
+                if (File.Exists(p)) File.Delete(p);
+            }
+            catch { }
+        }
+    }
+
+    public long GetTotalCacheBytes()
+    {
+        long total = _cache.GetAppCacheBytes();
+        try
+        {
+            if (Directory.Exists(_diskLyricsDir))
+            {
+                foreach (var f in Directory.EnumerateFiles(_diskLyricsDir, "*.json"))
+                {
+                    try { total += new FileInfo(f).Length; } catch { }
+                }
+            }
+        }
+        catch { }
+        return total;
+    }
+
+    public void ClearAllCaches(bool resetTrackRecords)
+    {
+        _memoryCache.Clear();
+        _cache.ClearAppCache();
+        try
+        {
+            if (Directory.Exists(_diskLyricsDir))
+            {
+                foreach (var f in Directory.EnumerateFiles(_diskLyricsDir, "*.json"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+            }
+        }
+        catch { }
+
+        if (resetTrackRecords)
+        {
+            _configStore.Current.ManualOverrides.Clear();
+            _configStore.Current.SongOffsetsMs.Clear();
+            _configStore.Save();
+        }
     }
 
     public async Task<LyricDocumentDto> ResolveLyricsAsync(
@@ -55,7 +126,7 @@ public sealed class LyricsPipelineService
             return cached;
         }
 
-        // Check saved manual override for this track
+        // Check saved manual override for this track first
         if (!forceRefresh && _configStore.Current.ManualOverrides.TryGetValue(playback.SongKey, out var manualRef))
         {
             var overrideDoc = await LoadCandidateAsync(manualRef.Source, manualRef.Id, null, playback.SongKey, ct);
@@ -64,11 +135,25 @@ public sealed class LyricsPipelineService
                 FinalizeDoc(overrideDoc);
                 overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
                 _memoryCache[playback.SongKey] = overrideDoc;
+                SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
                 return overrideDoc;
             }
         }
 
-        // ==================== STEP 1: Zero-Latency Verified Local Cache ====================
+        // Check persistent app disk lyrics cache (instant 0ms pre-cached recall on replay!)
+        if (!forceRefresh)
+        {
+            var diskHit = TryLoadFromDiskLyricsCache(playback.SongKey);
+            if (diskHit is { Lines.Count: > 0 })
+            {
+                FinalizeDoc(diskHit);
+                diskHit.StatusMessage = BuildStatusBadge(diskHit);
+                _memoryCache[playback.SongKey] = diskHit;
+                return diskHit;
+            }
+        }
+
+        // ==================== STEP 1: Zero-Latency Verified Local Apple Cache ====================
         var (instantAppleDoc, instantCatalogId) = _cache.TryFindVerifiedLocalMatchInstant(playback);
         LyricDocumentDto? primaryDoc = instantAppleDoc;
 
@@ -87,6 +172,7 @@ public sealed class LyricsPipelineService
             {
                 primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
                 _memoryCache[playback.SongKey] = primaryDoc;
+                SaveToDiskLyricsCache(playback.SongKey, primaryDoc);
                 return primaryDoc;
             }
             return new LyricDocumentDto
@@ -100,7 +186,11 @@ public sealed class LyricsPipelineService
         // ==================== STEP 2: Launch ALL Sources Concurrently at t=0ms ====================
         string query = $"{playback.Title} {playback.Artist}".Trim();
 
-        // Apple cache iTunes verification runs in parallel — NEVER blocks NetEase/QQ/LRCLIB!
+        // Direct Official Apple Music API runs concurrently whenever user token is configured!
+        var appleApiTask = primaryDoc is null && _appleApi.HasUserToken
+            ? _appleApi.FetchOfficialLyricsAsync(playback, instantCatalogId, ct)
+            : Task.FromResult<LyricDocumentDto?>(null);
+
         var appleVerifyTask = primaryDoc is null
             ? _cache.TryFindVerifiedMatchAsync(playback, ct)
             : Task.FromResult<(LyricDocumentDto? Doc, string? ResolvedCatalogId)>((primaryDoc, instantCatalogId));
@@ -111,13 +201,12 @@ public sealed class LyricsPipelineService
             ? _online.SearchLrcLibAsync(playback.Title, playback.Artist, playback.DurationMs, ct)
             : Task.FromResult(new List<LyricSearchCandidate>());
 
-        // Wait ONLY for fast domestic NetEase + QQ search first (~1.2s) — never block on overseas lrclib.net!
+        // Wait for fast NetEase + QQ search (~1s) while official Apple API & iTunes verify continue in parallel
         await Task.WhenAll(ncmSearchTask, qqSearchTask);
 
         var bestNcm = OnlineLyricsService.PickBestCandidate(ncmSearchTask.Result, playback.Title, playback.Artist, playback.DurationMs);
         var bestQq = OnlineLyricsService.PickBestCandidate(qqSearchTask.Result, playback.Title, playback.Artist, playback.DurationMs);
 
-        // Fetch NetEase & QQ lyrics concurrently (plus AMLL-DB by NCM ID!)
         var ncmFetchTask = bestNcm is not null ? _online.FetchNetEaseLyricsAsync(bestNcm.Id, playback.SongKey, ct) : Task.FromResult<LyricDocumentDto?>(null);
         var qqFetchTask = bestQq is not null ? _online.FetchQQMusicLyricsAsync(bestQq.Id, playback.SongKey, ct) : Task.FromResult<LyricDocumentDto?>(null);
         var ncmAmllTask = bestNcm is not null ? _online.FetchAmllTtmlAsync("ncm-lyrics", bestNcm.Id, playback.SongKey, ct) : Task.FromResult<LyricDocumentDto?>(null);
@@ -126,6 +215,12 @@ public sealed class LyricsPipelineService
 
         var ncmDoc = ncmFetchTask.Result;
         var qqDoc = qqFetchTask.Result;
+
+        // If direct Apple Music official API already completed, prefer its native syllable TTML!
+        if (primaryDoc is null && appleApiTask.IsCompletedSuccessfully && appleApiTask.Result is { Lines.Count: > 0 } fastApiDoc)
+        {
+            primaryDoc = fastApiDoc;
+        }
 
         LyricSearchCandidate? bestLrcLib = null;
         if (primaryDoc is null && ncmDoc is null && qqDoc is null)
@@ -148,25 +243,46 @@ public sealed class LyricsPipelineService
 
             FinalizeDoc(primaryDoc);
             primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-            // Push immediately to UI! User sees synced lyrics + Chinese translation in ~1-2s without opening Apple lyrics panel!
             onProgressiveUpdate?.Invoke(primaryDoc);
         }
 
-        // ==================== STEP 3: Silent Upgrade from Apple Cache / AMLL TTML DB ====================
-        LyricDocumentDto? verifiedAppleDoc = null;
-        string? resolvedCatalogId = instantCatalogId;
-        try
+        // ==================== STEP 3: Silent Upgrade from Apple Official API / Apple Cache / AMLL TTML DB ====================
+        LyricDocumentDto? officialApiDoc = null;
+        if (_appleApi.HasUserToken && primaryDoc?.PrimarySource != "apple-api")
         {
-            var finished = await Task.WhenAny(appleVerifyTask, Task.Delay(2200, ct));
-            if (finished == appleVerifyTask)
+            try
             {
-                (verifiedAppleDoc, resolvedCatalogId) = appleVerifyTask.Result;
+                var finishedApi = await Task.WhenAny(appleApiTask, Task.Delay(2500, ct));
+                if (finishedApi == appleApiTask && appleApiTask.IsCompletedSuccessfully)
+                    officialApiDoc = appleApiTask.Result;
             }
+            catch { }
         }
-        catch { }
 
-        // If verified Apple local cache arrived after online fallback, silently upgrade while keeping Chinese translation!
-        if (verifiedAppleDoc is { Lines.Count: > 0 } && primaryDoc?.PrimarySource != "apple-cache")
+        if (officialApiDoc is { Lines.Count: > 0 })
+        {
+            primaryDoc = UpgradePrimaryPreservingAux(officialApiDoc, primaryDoc);
+            FinalizeDoc(primaryDoc);
+            primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
+            onProgressiveUpdate?.Invoke(primaryDoc);
+        }
+
+        LyricDocumentDto? verifiedAppleDoc = null;
+        string? resolvedCatalogId = primaryDoc?.CatalogId ?? instantCatalogId;
+        if (primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache"))
+        {
+            try
+            {
+                var finished = await Task.WhenAny(appleVerifyTask, Task.Delay(2000, ct));
+                if (finished == appleVerifyTask && appleVerifyTask.IsCompletedSuccessfully)
+                {
+                    (verifiedAppleDoc, resolvedCatalogId) = appleVerifyTask.Result;
+                }
+            }
+            catch { }
+        }
+
+        if (verifiedAppleDoc is { Lines.Count: > 0 } && primaryDoc?.PrimarySource is not ("apple-api" or "apple-cache"))
         {
             primaryDoc = UpgradePrimaryPreservingAux(verifiedAppleDoc, primaryDoc);
             FinalizeDoc(primaryDoc);
@@ -174,7 +290,7 @@ public sealed class LyricsPipelineService
             onProgressiveUpdate?.Invoke(primaryDoc);
         }
 
-        // Opportunistically check AMLL TTML DB (by Apple catalog ID or NCM ID, bounded wait)
+        // Check AMLL TTML DB (by Apple catalog ID or NCM ID, bounded wait)
         var amAmllTask = !string.IsNullOrWhiteSpace(resolvedCatalogId)
             ? _online.FetchAmllTtmlAsync("am-lyrics", resolvedCatalogId, playback.SongKey, ct)
             : Task.FromResult<LyricDocumentDto?>(null);
@@ -228,20 +344,17 @@ public sealed class LyricsPipelineService
         FinalizeDoc(primaryDoc);
         primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
         _memoryCache[playback.SongKey] = primaryDoc;
+        SaveToDiskLyricsCache(playback.SongKey, primaryDoc);
         return primaryDoc;
     }
 
-    /// <summary>
-    /// Called by FileSystemWatcher when Apple Music writes a new syllable-lyrics file while a song is playing.
-    /// Silently upgrades to official Apple TTML while keeping any merged Chinese translations intact.
-    /// </summary>
     public async Task<LyricDocumentDto?> TrySilentCacheUpgradeAsync(
         PlaybackSnapshot playback,
         LyricDocumentDto? currentDoc,
         CancellationToken ct)
     {
         if (!playback.HasSession || string.IsNullOrWhiteSpace(playback.Title)) return null;
-        if (currentDoc is { PrimarySource: "apple-cache", HasWordTiming: true }) return null;
+        if (currentDoc is { PrimarySource: "apple-cache" or "apple-api", HasWordTiming: true }) return null;
 
         var (appleDoc, _) = await _cache.TryFindVerifiedMatchAsync(playback, ct);
         if (appleDoc is null || appleDoc.Lines.Count == 0) return null;
@@ -250,6 +363,7 @@ public sealed class LyricsPipelineService
         FinalizeDoc(upgraded);
         upgraded.StatusMessage = BuildStatusBadge(upgraded);
         _memoryCache[playback.SongKey] = upgraded;
+        SaveToDiskLyricsCache(playback.SongKey, upgraded);
         return upgraded;
     }
 
@@ -285,19 +399,24 @@ public sealed class LyricsPipelineService
         return newPrimary;
     }
 
+    /// <summary>
+    /// v1.2 Fix (Section 2.2.1): Strictly filter local Apple cache by search keywords and support CancellationToken!
+    /// </summary>
     public async Task<List<LyricSearchCandidate>> ManualSearchAsync(string keyword, string artist, double durationMs, CancellationToken ct)
     {
         string query = $"{keyword} {artist}".Trim();
+        if (string.IsNullOrWhiteSpace(query)) return new List<LyricSearchCandidate>();
 
-        var cacheTask = _cache.GetCachedCandidatesAsync(ct);
+        var cacheTask = _cache.GetCachedCandidatesAsync(keyword, artist, ct);
         var ncmTask = _online.SearchNetEaseAsync(query, durationMs, ct);
         var qqTask = _online.SearchQQMusicAsync(query, durationMs, ct);
         var lrcLibTask = _online.SearchLrcLibAsync(keyword, artist, durationMs, ct);
 
         await Task.WhenAll(cacheTask, ncmTask, qqTask, lrcLibTask);
+        ct.ThrowIfCancellationRequested();
 
         var all = new List<LyricSearchCandidate>();
-        all.AddRange(cacheTask.Result.Take(5));
+        all.AddRange(cacheTask.Result.Take(4));
         all.AddRange(ncmTask.Result.Take(6));
         all.AddRange(qqTask.Result.Take(6));
         all.AddRange(lrcLibTask.Result.Take(4));
@@ -347,7 +466,10 @@ public sealed class LyricsPipelineService
         }
 
         if (!string.IsNullOrWhiteSpace(currentPlayback.SongKey))
+        {
             _memoryCache[currentPlayback.SongKey] = result;
+            SaveToDiskLyricsCache(currentPlayback.SongKey, result);
+        }
 
         return result;
     }
@@ -428,28 +550,45 @@ public sealed class LyricsPipelineService
         doc.NeedsRomajiFallback = !doc.HasRomaji && TtmlParser.ContainsJapanese(doc.Lines);
     }
 
-    private static bool IsPrimarilyChinese(List<LyricLineDto> lines)
+    private string GetDiskCacheFilePath(string songKey)
     {
-        if (lines.Count == 0) return false;
-        int cjk = 0, kana = 0, latin = 0, hangul = 0;
-        foreach (var l in lines)
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(songKey.ToLowerInvariant())))[..16];
+        return Path.Combine(_diskLyricsDir, $"{hash}.json");
+    }
+
+    private LyricDocumentDto? TryLoadFromDiskLyricsCache(string songKey)
+    {
+        try
         {
-            foreach (char c in l.Original)
-            {
-                if (c >= '\u4E00' && c <= '\u9FFF') cjk++;
-                else if ((c >= '\u3040' && c <= '\u309F') || (c >= '\u30A0' && c <= '\u30FF')) kana++;
-                else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) latin++;
-                else if (c >= '\uAC00' && c <= '\uD7AF') hangul++;
-            }
+            var path = GetDiskCacheFilePath(songKey);
+            if (!File.Exists(path)) return null;
+            var doc = JsonSerializer.Deserialize<LyricDocumentDto>(File.ReadAllText(path), CacheJsonOpts);
+            if (doc is { Lines.Count: > 0 } && string.Equals(doc.SongKey, songKey, StringComparison.OrdinalIgnoreCase))
+                return doc;
         }
-        if (kana >= 3 || hangul >= 3) return false;
-        return cjk > latin && cjk >= 10;
+        catch { }
+        return null;
+    }
+
+    private void SaveToDiskLyricsCache(string songKey, LyricDocumentDto doc)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(songKey) || doc.Lines.Count == 0) return;
+            Directory.CreateDirectory(_diskLyricsDir);
+            var path = GetDiskCacheFilePath(songKey);
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(doc, CacheJsonOpts));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch { }
     }
 
     private static string BuildStatusBadge(LyricDocumentDto doc)
     {
         string primaryName = doc.PrimarySource switch
         {
+            "apple-api" => "Apple 官方",
             "apple-cache" => "Apple 缓存",
             "amll-db" => "AMLL TTML",
             "netease" => "网易云",
