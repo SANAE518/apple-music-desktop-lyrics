@@ -50,8 +50,9 @@ internal static class Program
             var appleApi = new AppleMusicApiService(http);
             var onlineService = new OnlineLyricsService(http);
             var pipeline = new LyricsPipelineService(cacheService, appleApi, onlineService, configStore);
+            var autoCalibrator = new AudioLatencyAutoCalibrator();
 
-            using var form = new LyricsHostForm(configStore, smtc, cacheService, appleApi, pipeline);
+            using var form = new LyricsHostForm(configStore, smtc, cacheService, appleApi, pipeline, autoCalibrator);
             Application.Run(form);
             AppLogger.Log("Application exited cleanly.");
         }

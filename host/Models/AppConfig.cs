@@ -2,7 +2,7 @@ namespace AppleMusicLyrics.Models;
 
 public sealed class AppConfig
 {
-    public int ConfigVersion { get; set; } = 5;
+    public int ConfigVersion { get; set; } = 6;
 
     // Layout: "dock-left" | "dock-right" | "floating"
     public string LayoutMode { get; set; } = "dock-right";
@@ -60,11 +60,12 @@ public sealed class AppConfig
     // "auto" mirrors by ScreenSide (left half -> main left / sub right; right half -> main right / sub left)
     public string TextAlign { get; set; } = "auto";        // "auto" | "left" | "center" | "right"
 
-    // Lyrics display toggles
+    // Lyrics display & local auto-sync toggles
     public bool ShowRomaji { get; set; } = true;
     public bool ShowTranslation { get; set; } = true;
     public bool AutoRomajiFallback { get; set; } = true;
     public bool EnableOnlineComplement { get; set; } = true;
+    public bool AutoCalibrateLatency { get; set; } = true;
 
     // v1.2 Timing offset (ms): calibrated by -500ms relative to v1.1 so 0ms aligns directly with vocals.
     // Slider range: -3000ms .. +3000ms (step 50ms)

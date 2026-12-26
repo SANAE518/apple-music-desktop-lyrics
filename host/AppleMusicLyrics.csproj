@@ -11,6 +11,7 @@
     <AssemblyName>AppleMusicLyrics</AssemblyName>
     <RootNamespace>AppleMusicLyrics</RootNamespace>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
 
     <!-- v1.2 Multi-Resolution Application Icon (High-res L词 / Low-res L) -->
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>

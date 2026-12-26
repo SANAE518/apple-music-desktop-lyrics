@@ -40,6 +40,7 @@ export interface AppConfig {
   showTranslation: boolean;
   autoRomajiFallback: boolean;
   enableOnlineComplement: boolean;
+  autoCalibrateLatency: boolean;
   globalOffsetMs: number;
   songOffsetsMs: Record<string, number>;
   hasAppleMusicToken?: boolean;
@@ -48,6 +49,16 @@ export interface AppConfig {
 export interface CacheStats {
   cacheBytes: number;
   backupCount: number;
+}
+
+export interface AutoCalibrationStatus {
+  state: 'idle' | 'listening' | 'calibrated' | 'low-confidence' | 'disabled' | 'unavailable';
+  songKey: string;
+  suggestedOffsetMs: number;
+  appliedOffsetMs: number;
+  confidence: number;
+  endpointLatencyMs: number;
+  message: string;
 }
 
 export interface PlaybackSnapshot {
@@ -116,7 +127,7 @@ export interface LyricSearchCandidate {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  configVersion: 5,
+  configVersion: 6,
   layoutMode: 'dock-right',
   screenSide: 'right',
   dockWidthPercent: 24,
@@ -151,6 +162,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   showTranslation: true,
   autoRomajiFallback: true,
   enableOnlineComplement: true,
+  autoCalibrateLatency: true,
   globalOffsetMs: 0,
   songOffsetsMs: {},
   hasAppleMusicToken: false,

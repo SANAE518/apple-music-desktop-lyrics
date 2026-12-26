@@ -117,13 +117,11 @@ public sealed class ConfigStore
             migrated = true;
         }
 
-        if (cfg.ConfigVersion < 5)
+        if (cfg.ConfigVersion < 6)
         {
-            cfg.ConfigVersion = 5;
-            // v1.2 final clock calibration (-0.75s audio pipeline alignment vs old +1.0s lead):
-            // reset old manual negative offset workarounds so 0ms is cleanly aligned out of the box.
+            cfg.ConfigVersion = 6;
+            // v1.2.1 clock calibration adjusted +300ms (-0.75s -> -0.45s); reset old manual global offset to 0ms
             cfg.GlobalOffsetMs = 0;
-            cfg.SongOffsetsMs?.Clear();
             if (string.Equals(cfg.BlurColor, "#5518181E", StringComparison.OrdinalIgnoreCase))
                 cfg.BlurColor = "#2418181E";
             migrated = true;

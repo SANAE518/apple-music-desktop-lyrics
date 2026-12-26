@@ -114,8 +114,27 @@ body,
   opacity: 0.84 !important;
 }
 
+/* v1.2.1 FIX (Fig 1 & Fig 2):
+   1. Neutralize AMLL's single-character emphasize scale/float distortion on sustained >=1000ms words (e.g. "穷")
+      so all words stay cleanly aligned on the exact same baseline with zero ghosting.
+   2. Enforce uniform dimmed opacity (0.22) on ALL inactive lines outside AMLL's ±2 brightness window
+      (both past lines at top AND far upcoming lines at bottom) so top/bottom lines never turn solid bright white! */
+.lyrics-stage .FmKaba_emphasize,
+.lyrics-stage .FmKaba_emphasize > span {
+  transform: none !important;
+  backface-visibility: visible !important;
+}
+
+.lyrics-stage .FmKaba_lyricLine:not(.FmKaba_gradientMask):not(.v12-line-singing) > .FmKaba_lyricMainLine:not(.FmKaba_lyricMainLineBright):not(.FmKaba_lyricMainLineDim) {
+  opacity: 0.22 !important;
+}
+
 .lyrics-stage .FmKaba_lyricLine.v12-line-singing > .FmKaba_lyricMainLineBright {
   opacity: 1 !important;
+}
+
+.lyrics-stage .FmKaba_lyricLine.v12-line-singing > .FmKaba_lyricMainLineDim {
+  opacity: 0 !important;
 }
 
 /* ==================== SCREEN-SIDE MIRROR ALIGNMENT (v1.2) ====================
@@ -194,11 +213,12 @@ body,
   transform-origin: center center !important;
 }
 
-/* Three-tier typography: Original -> Romaji -> Chinese Translation */
+/* Three-tier typography: Original -> Romaji -> Chinese Translation
+   Dim sublines cleanly on inactive lines (matching dimmed main lyrics at top/bottom), brighten on active lines */
 .lyrics-stage [data-amll-role='translation'] {
   font-size: max(0.56em, 13px) !important;
   font-weight: 600;
-  opacity: 0.76 !important;
+  opacity: 0.28 !important;
   margin-top: 0.14em;
   line-height: 1.38 !important;
   letter-spacing: 0.01em;
@@ -207,7 +227,7 @@ body,
 .lyrics-stage [data-amll-role='romanization'] {
   font-size: max(0.49em, 12px) !important;
   font-weight: 400;
-  opacity: 0.68 !important;
+  opacity: 0.24 !important;
   margin-top: 0.12em;
   line-height: 1.42 !important;
 }

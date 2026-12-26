@@ -9,16 +9,18 @@ import {
   RotateCcw,
   Download,
   Upload,
-  KeyRound,
-  LogIn,
+  ShieldCheck,
+  ExternalLink,
   Unlink,
   AlertTriangle,
+  Activity,
 } from 'lucide-react';
 import {
   formatBytes,
   getActiveArgb,
   type AnimationMode,
   type AppConfig,
+  type AutoCalibrationStatus,
   type BackdropStyle,
   type CacheStats,
   type LayoutMode,
@@ -33,6 +35,7 @@ interface SettingsPanelProps {
   config: AppConfig;
   playback: PlaybackSnapshot | null;
   cacheStats: CacheStats;
+  autoCalStatus: AutoCalibrationStatus | null;
   onClose: () => void;
 }
 
@@ -60,6 +63,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   config,
   playback,
   cacheStats,
+  autoCalStatus,
   onClose,
 }) => {
   const [confirmMode, setConfirmMode] = useState<'none' | 'clear-cache' | 'reset-all'>('none');
@@ -174,6 +178,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 />
               </div>
             )}
+
+            {/* Local Audio-to-Lyrics Auto-Calibration (100% local WASAPI loopback, zero network) */}
+            <div className="token-box">
+              <div className="toggle-row">
+                <span className="token-title">
+                  <Activity size={12} /> 本地自动识别歌词与歌曲延迟
+                </span>
+                <input
+                  type="checkbox"
+                  checked={config.autoCalibrateLatency !== false}
+                  onChange={(e) => patch({ autoCalibrateLatency: e.target.checked })}
+                />
+              </div>
+              <div className="token-desc">
+                {autoCalStatus?.message
+                  ? autoCalStatus.message
+                  : '切歌后通过本机音频环回分析人声包络与歌词区间相关性，自动估算并保存单曲偏移（纯本地运算，不上传任何音频）。'}
+              </div>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="mini-action primary"
+                  onClick={() => postToHost('run-auto-calibration')}
+                >
+                  <Activity size={12} /> 立即校准当前歌曲
+                </button>
+              </div>
+            </div>
           </section>
 
           {/* Section 2: 5 Backdrop Styles & Custom Color Wheel (Section 2.4.1 & 2.4.2 & 2.5) */}
@@ -361,33 +393,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               />
             </div>
 
-            {/* Direct Official Apple Music Lyrics Token (Optional) */}
+            {/* Zero-Risk Apple Account Safety Mode (No embedded WebView Apple ID login!) */}
             <div className="token-box">
               <div className="token-header">
                 <span className="token-title">
-                  <KeyRound size={12} /> Apple Music 官方歌词直连
+                  <ShieldCheck size={13} /> Apple 账号零风控安全策略
                 </span>
-                <span className={`token-status ${config.hasAppleMusicToken ? 'connected' : ''}`}>
-                  {config.hasAppleMusicToken ? '已连接' : '未配置'}
+                <span className="token-status connected">
+                  {config.hasAppleMusicToken ? '浏览器凭证已连' : '免登录零风控'}
                 </span>
               </div>
               <div className="token-desc">
-                配置后切歌直接拉取官方逐字 TTML 与罗马音，无需在 Apple Music 中手动点开歌词面板。
+                为防止 Apple ID 触发风控或封号，本程序<strong>绝不内置网页登录 Apple 账号</strong>。默认通过 AMLL 社区逐字库 + 网易云/QQ/LRCLIB + 官方客户端本地缓存只读监听实现全自动零风控切歌出词。
               </div>
               <div className="btn-row">
                 <button
                   type="button"
-                  className="mini-action primary"
-                  onClick={() => postToHost('open-apple-login')}
+                  className="mini-action"
+                  onClick={() => postToHost('open-apple-browser')}
+                  title="仅调用您日常使用的系统默认浏览器打开官网，避免第三方内置容器触发风控"
                 >
-                  <LogIn size={12} /> 登录自动获取
+                  <ExternalLink size={12} /> 用系统浏览器打开官网
                 </button>
                 <button
                   type="button"
                   className="mini-action"
                   onClick={() => setShowManualToken((v) => !v)}
                 >
-                  手动填入 Token
+                  {showManualToken ? '收起手动凭证' : '高级：手动粘贴只读凭证'}
                 </button>
                 {config.hasAppleMusicToken && (
                   <button
@@ -395,22 +428,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     className="mini-action danger-ghost"
                     onClick={() => postToHost('clear-apple-token')}
                   >
-                    <Unlink size={12} /> 断开
+                    <Unlink size={12} /> 断开凭证
                   </button>
                 )}
               </div>
               {showManualToken && (
-                <div className="manual-token-row">
-                  <input
-                    type="password"
-                    placeholder="粘贴 media-user-token"
-                    value={manualTokenInput}
-                    onChange={(e) => setManualTokenInput(e.target.value)}
-                  />
-                  <button type="button" className="mini-action primary" onClick={handleSaveManualToken}>
-                    保存
-                  </button>
-                </div>
+                <>
+                  <div className="token-desc">
+                    仅建议在您日常受信任的浏览器中已正常登录 music.apple.com 时，手动复制 Cookie 中的 media-user-token 粘贴到下方；本程序已内置 6 秒节流与本地永久缓存，不会高频请求接口。
+                  </div>
+                  <div className="manual-token-row">
+                    <input
+                      type="password"
+                      placeholder="粘贴日常浏览器中的 media-user-token"
+                      value={manualTokenInput}
+                      onChange={(e) => setManualTokenInput(e.target.value)}
+                    />
+                    <button type="button" className="mini-action primary" onClick={handleSaveManualToken}>
+                      保存
+                    </button>
+                  </div>
+                </>
               )}
             </div>
 

@@ -17,10 +17,9 @@ public sealed class AppleMusicClock
     private const double DiscontinuitySec = 1.6;
     private const double MaxPublishAgeSec = 2.5;
 
-    // v1.2 Calibration: empirically calibrated against Windows Apple Music SMTC + WASAPI/audio output buffer.
-    // Intersecting [rawSec, rawSec + 1.0) recovers true SMTC decode time; subtracting 0.75s aligns
-    // visual lyrics directly with heard vocals so user GlobalOffsetMs = 0 is spot-on across tracks.
-    private const double AppleMusicPipelineLeadSec = -0.75;
+    // v1.2.1 Calibration: adjusted +300ms (-0.75s -> -0.45s) based on live playback verification
+    // so GlobalOffsetMs = 0 aligns naturally with Apple Music audio output across tracks.
+    private const double AppleMusicPipelineLeadSec = -0.45;
 
     private readonly List<(double Low, double High)> _bounds = new();
     private double _lastRawPosSec = -1;

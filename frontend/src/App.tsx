@@ -5,6 +5,7 @@ import {
   DEFAULT_CONFIG,
   getEffectiveArgb,
   type AppConfig,
+  type AutoCalibrationStatus,
   type CacheStats,
   type LyricDocumentDto,
   type LyricSearchCandidate,
@@ -28,6 +29,7 @@ export const App: React.FC = () => {
   const [rawLyrics, setRawLyrics] = useState<LyricDocumentDto | null>(null);
   const [lyrics, setLyrics] = useState<LyricDocumentDto | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStats>({ cacheBytes: 0, backupCount: 0 });
+  const [autoCalStatus, setAutoCalStatus] = useState<AutoCalibrationStatus | null>(null);
 
   const [hovered, setHovered] = useState(false);
   const [dragMode, setDragMode] = useState(false);
@@ -117,6 +119,9 @@ export const App: React.FC = () => {
           break;
         case 'cache-stats':
           setCacheStats(msg.payload || { cacheBytes: 0, backupCount: 0 });
+          break;
+        case 'auto-calibration':
+          setAutoCalStatus(msg.payload || null);
           break;
         case 'toast':
           if (msg.payload?.message) {
@@ -301,6 +306,7 @@ export const App: React.FC = () => {
           config={config}
           playback={playback}
           cacheStats={cacheStats}
+          autoCalStatus={autoCalStatus}
           onClose={() => setSettingsOpen(false)}
         />
       </ErrorBoundary>

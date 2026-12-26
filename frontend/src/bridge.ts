@@ -1,4 +1,4 @@
-import type { AppConfig, CacheStats, LyricDocumentDto, LyricSearchCandidate, PlaybackSnapshot } from './types';
+import type { AppConfig, AutoCalibrationStatus, CacheStats, LyricDocumentDto, LyricSearchCandidate, PlaybackSnapshot } from './types';
 
 declare global {
   interface Window {
@@ -20,6 +20,7 @@ export type HostMessage =
   | { type: 'open-search'; payload: null }
   | { type: 'search-results'; payload: { requestId: string; candidates: LyricSearchCandidate[] } }
   | { type: 'cache-stats'; payload: CacheStats }
+  | { type: 'auto-calibration'; payload: AutoCalibrationStatus }
   | { type: 'toast'; payload: { message: string } };
 
 export function postToHost(type: string, payload?: unknown): void {

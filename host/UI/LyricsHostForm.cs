@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.IO.Compression;
 using System.Reflection;
@@ -36,6 +37,7 @@ public sealed class LyricsHostForm : Form
     private readonly AppleMusicCacheService _cacheService;
     private readonly AppleMusicApiService _appleApi;
     private readonly LyricsPipelineService _pipeline;
+    private readonly AudioLatencyAutoCalibrator _autoCalibrator;
     private readonly TrayIconManager _tray;
     private readonly WebView2 _webView;
     private readonly System.Windows.Forms.Timer _saveBoundsDebounce;
@@ -61,13 +63,15 @@ public sealed class LyricsHostForm : Form
         SmtcMediaService smtc,
         AppleMusicCacheService cacheService,
         AppleMusicApiService appleApi,
-        LyricsPipelineService pipeline)
+        LyricsPipelineService pipeline,
+        AudioLatencyAutoCalibrator autoCalibrator)
     {
         _configStore = configStore;
         _smtc = smtc;
         _cacheService = cacheService;
         _appleApi = appleApi;
         _pipeline = pipeline;
+        _autoCalibrator = autoCalibrator;
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -107,6 +111,9 @@ public sealed class LyricsHostForm : Form
 
         _smtc.SnapshotUpdated += OnSmtcSnapshotUpdated;
         _smtc.TrackChanged += OnSmtcTrackChanged;
+
+        _autoCalibrator.StatusChanged += status => PostToFrontend("auto-calibration", status);
+        _autoCalibrator.TrackOffsetCalibrated += OnTrackOffsetAutoCalibrated;
 
         Load += OnFormLoad;
         Shown += OnFormShown;
@@ -323,6 +330,7 @@ public sealed class LyricsHostForm : Form
                     _configStore.Current.HasAppleMusicToken = _appleApi.HasUserToken;
                     PushConfigToFrontend();
                     PushCacheStatsToFrontend();
+                    PostToFrontend("auto-calibration", _autoCalibrator.LastStatus);
                     var snap = await _smtc.ForceRefreshAsync();
                     PostToFrontend("playback", snap);
                     if (_currentLyrics is not null)
@@ -493,11 +501,11 @@ public sealed class LyricsHostForm : Form
                     break;
 
                 case "export-config":
-                    HandleExportConfig();
+                    BeginInvoke(HandleExportConfig);
                     break;
 
                 case "import-config":
-                    HandleImportConfig();
+                    BeginInvoke(HandleImportConfig);
                     break;
 
                 case "set-apple-token":
@@ -523,8 +531,27 @@ public sealed class LyricsHostForm : Form
                     PostToFrontend("toast", new { message = "已断开 Apple Music 凭证" });
                     break;
 
-                case "open-apple-login":
-                    HandleOpenAppleLogin();
+                case "run-auto-calibration":
+                    if (_smtc.LastSnapshot.HasSession && _currentLyrics is { Lines.Count: >= 4 })
+                    {
+                        _autoCalibrator.StartForTrack(_smtc.LastSnapshot.SongKey, _currentLyrics, manualTrigger: true, existingManualSongOffsetMs: 0);
+                    }
+                    else
+                    {
+                        PostToFrontend("toast", new { message = "请先播放带歌词的歌曲后再进行本地自动校准" });
+                    }
+                    break;
+
+                case "open-apple-browser":
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = "https://music.apple.com/",
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { }
                     break;
 
                 case "log-error":
@@ -626,28 +653,26 @@ public sealed class LyricsHostForm : Form
         }
     }
 
-    private void HandleOpenAppleLogin()
+    private void OnTrackOffsetAutoCalibrated(string songKey, int offsetMs, double confidence)
     {
-        try
+        if (IsDisposed || _cleanedUp) return;
+        BeginInvoke(() =>
         {
-            using var loginForm = new AppleLoginForm();
-            if (loginForm.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(loginForm.CapturedMediaUserToken))
+            if (IsDisposed || _cleanedUp) return;
+            if (!string.Equals(_smtc.LastSnapshot.SongKey, songKey, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var cfg = _configStore.Current;
+            if (offsetMs == 0) cfg.SongOffsetsMs.Remove(songKey);
+            else cfg.SongOffsetsMs[songKey] = Math.Clamp(offsetMs, -3000, 3000);
+            _configStore.Save();
+            PushConfigToFrontend();
+            if (offsetMs != 0)
             {
-                _appleApi.SetMediaUserToken(loginForm.CapturedMediaUserToken);
-                _configStore.Current.HasAppleMusicToken = true;
-                PushConfigToFrontend();
-                PostToFrontend("toast", new { message = "已自动提取 Apple Music 官方歌词凭证" });
-                if (_smtc.LastSnapshot.HasSession)
-                {
-                    _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
-                    TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
-                }
+                string sign = offsetMs > 0 ? $"+{offsetMs}" : $"{offsetMs}";
+                PostToFrontend("toast", new { message = $"本地自动校准完成：当前单曲已微调 {sign}ms" });
             }
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Log($"AppleLoginForm error: {ex.Message}");
-        }
+        });
     }
 
     private void PushCacheStatsToFrontend()
@@ -737,6 +762,11 @@ public sealed class LyricsHostForm : Form
             cfg.AutoRomajiFallback = arf.GetBoolean();
         if (patch.TryGetProperty("enableOnlineComplement", out var eoc) && eoc.ValueKind is JsonValueKind.True or JsonValueKind.False)
             cfg.EnableOnlineComplement = eoc.GetBoolean();
+        if (patch.TryGetProperty("autoCalibrateLatency", out var acl) && acl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            cfg.AutoCalibrateLatency = acl.GetBoolean();
+            if (!cfg.AutoCalibrateLatency) _autoCalibrator.StopSession();
+        }
 
         _configStore.Save();
         if (layoutChanged) ApplyLayoutGeometry(animate: layoutModeChanged);
@@ -779,13 +809,19 @@ public sealed class LyricsHostForm : Form
 
     private void OnSmtcSnapshotUpdated(PlaybackSnapshot snapshot)
     {
+        int songOff = !string.IsNullOrWhiteSpace(snapshot.SongKey)
+            && _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var v) ? v : 0;
+        _autoCalibrator.UpdatePlaybackState(snapshot, _configStore.Current.GlobalOffsetMs, songOff);
         PostToFrontend("playback", snapshot);
     }
 
     private void OnSmtcTrackChanged(PlaybackSnapshot snapshot)
     {
-        // Cancel any stale manual search from previous track immediately!
         try { _searchCts?.Cancel(); } catch { }
+        _autoCalibrator.StopSession();
+        int songOff = !string.IsNullOrWhiteSpace(snapshot.SongKey)
+            && _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var v) ? v : 0;
+        _autoCalibrator.UpdatePlaybackState(snapshot, _configStore.Current.GlobalOffsetMs, songOff);
 
         _currentLyrics = new LyricDocumentDto
         {
@@ -856,6 +892,13 @@ public sealed class LyricsHostForm : Form
                 _currentLyrics = doc;
                 PostToFrontend("lyrics", doc);
                 PushCacheStatsToFrontend();
+
+                // Trigger lightweight local WASAPI vocal-envelope auto-calibration for this track
+                if (_configStore.Current.AutoCalibrateLatency && doc.Lines.Count >= 4)
+                {
+                    int existingSongOff = _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var ev) ? ev : 0;
+                    _autoCalibrator.StartForTrack(snapshot.SongKey, doc, manualTrigger: false, existingManualSongOffsetMs: existingSongOff);
+                }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -1325,6 +1368,7 @@ public sealed class LyricsHostForm : Form
         try { _cacheService.Dispose(); } catch { }
         try { _lyricsCts?.Cancel(); _lyricsCts?.Dispose(); } catch { }
         try { _searchCts?.Cancel(); _searchCts?.Dispose(); } catch { }
+        try { _autoCalibrator.Dispose(); } catch { }
         try { _formIcon?.Dispose(); } catch { }
     }
 

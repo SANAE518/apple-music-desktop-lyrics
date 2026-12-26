@@ -7,12 +7,11 @@ using AppleMusicLyrics.Models;
 namespace AppleMusicLyrics.Services;
 
 /// <summary>
-/// v1.2 Direct Apple Music Official Lyrics API client (inspired by AM-Desktop-Lyrics):
-///   - Automatically extracts Apple Music Web Developer Token (JWT) from music.apple.com frontend JS bundle.
+/// v1.2 Direct Apple Music Official Lyrics API client:
+///   - Automatically extracts Apple Music Web Developer Token (ES256 JWT) from music.apple.com JS bundle.
 ///   - Stores user's optional media-user-token locally in %APPDATA%\AppleMusicLyrics\secrets.json (never exported/logged).
-///   - Fetches official syllable-lyrics / lyrics TTML directly upon track change WITHOUT needing to click
-///     Apple Music's lyrics button in the desktop client!
-///   - Falls back cleanly and immediately when unconfigured or timed out.
+///   - Fetches official syllable-lyrics / lyrics TTML directly upon track change without clicking
+///     Apple Music's desktop lyrics panel.
 /// </summary>
 public sealed partial class AppleMusicApiService
 {
@@ -26,6 +25,10 @@ public sealed partial class AppleMusicApiService
     private DateTimeOffset _devTokenFetchedUtc = DateTimeOffset.MinValue;
     private string _storefront = "cn";
     private bool _storefrontResolved;
+
+    // Anti-risk rate limiting: max 1 call per 6s, automatic 30-min backoff on 401/403/429
+    private DateTimeOffset _lastApiCallUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _backoffUntilUtc = DateTimeOffset.MinValue;
 
     public bool HasUserToken => !string.IsNullOrWhiteSpace(_mediaUserToken);
 
@@ -54,10 +57,6 @@ public sealed partial class AppleMusicApiService
         try { if (File.Exists(_secretsPath)) File.Delete(_secretsPath); } catch { }
     }
 
-    /// <summary>
-    /// Attempts to fetch official Apple Music TTML directly via amp-api.music.apple.com.
-    /// Returns null immediately if media-user-token is not configured or request times out (<= 4.5s).
-    /// </summary>
     public async Task<LyricDocumentDto?> FetchOfficialLyricsAsync(
         PlaybackSnapshot playback,
         string? knownCatalogId,
@@ -66,14 +65,24 @@ public sealed partial class AppleMusicApiService
         if (!HasUserToken || string.IsNullOrWhiteSpace(playback.Title))
             return null;
 
+        // Anti-risk protection: respect cooldown & auth/rate-limit backoff so account is never flagged
+        var now = DateTimeOffset.UtcNow;
+        if (now < _backoffUntilUtc) return null;
+        if ((now - _lastApiCallUtc).TotalSeconds < 6.0) return null;
+        _lastApiCallUtc = now;
+
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4.5));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5.5));
             var token = timeoutCts.Token;
 
             string? devToken = await EnsureDeveloperTokenAsync(forceRefresh: false, token);
-            if (string.IsNullOrWhiteSpace(devToken)) return null;
+            if (string.IsNullOrWhiteSpace(devToken))
+            {
+                AppLogger.Log("AppleMusicApiService: failed to acquire developer token.");
+                return null;
+            }
 
             string storefront = await EnsureStorefrontAsync(devToken, token);
 
@@ -84,14 +93,14 @@ public sealed partial class AppleMusicApiService
             }
             if (string.IsNullOrWhiteSpace(songId)) return null;
 
-            // Try word-synced syllable-lyrics first, then standard line-synced lyrics
             var doc = await FetchSongLyricsEndpointAsync(devToken, storefront, songId, "syllable-lyrics", playback.SongKey, token)
                    ?? await FetchSongLyricsEndpointAsync(devToken, storefront, songId, "lyrics", playback.SongKey, token);
 
             return doc;
         }
-        catch
+        catch (Exception ex)
         {
+            AppLogger.Log($"AppleMusicApiService.FetchOfficialLyricsAsync warning: {ex.Message}");
             return null;
         }
     }
@@ -113,13 +122,29 @@ public sealed partial class AppleMusicApiService
 
         if (resp.StatusCode == HttpStatusCode.Unauthorized)
         {
-            // Developer token expired -> refresh once
             string? refreshed = await EnsureDeveloperTokenAsync(forceRefresh: true, ct);
-            if (string.IsNullOrWhiteSpace(refreshed)) return null;
+            if (string.IsNullOrWhiteSpace(refreshed))
+            {
+                _backoffUntilUtc = DateTimeOffset.UtcNow.AddMinutes(30);
+                return null;
+            }
             using var retryReq = CreateAmpRequest(url, refreshed);
             using var retryResp = await _http.SendAsync(retryReq, ct);
+            if (retryResp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+            {
+                _backoffUntilUtc = DateTimeOffset.UtcNow.AddMinutes(30);
+                AppLogger.Log($"AppleMusicApiService: backing off 30m after HTTP {(int)retryResp.StatusCode} to protect account.");
+                return null;
+            }
             if (!retryResp.IsSuccessStatusCode) return null;
             return await ParseAmpLyricsResponseAsync(retryResp, songId, songKey, ct);
+        }
+
+        if (resp.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+        {
+            _backoffUntilUtc = DateTimeOffset.UtcNow.AddMinutes(30);
+            AppLogger.Log($"AppleMusicApiService: backing off 30m after HTTP {(int)resp.StatusCode} to protect account.");
+            return null;
         }
 
         if (!resp.IsSuccessStatusCode) return null;
@@ -240,31 +265,39 @@ public sealed partial class AppleMusicApiService
                 return _developerToken;
             }
 
-            // Fetch music.apple.com HTML to find main index JS bundle
-            using var pageReq = new HttpRequestMessage(HttpMethod.Get, "https://music.apple.com/us/browse");
-            using var pageResp = await _http.SendAsync(pageReq, ct);
-            if (!pageResp.IsSuccessStatusCode) return _developerToken;
-            string html = Encoding.UTF8.GetString(await pageResp.Content.ReadAsByteArrayAsync(ct));
-
-            var scriptMatches = AssetJsRegex().Matches(html);
-            foreach (Match m in scriptMatches)
+            string[] entryPages = ["https://music.apple.com/", "https://music.apple.com/cn/new", "https://music.apple.com/us/browse"];
+            foreach (var entryUrl in entryPages)
             {
-                string src = m.Groups[1].Value;
-                string jsUrl = src.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                    ? src
-                    : "https://music.apple.com" + (src.StartsWith('/') ? src : "/" + src);
                 try
                 {
-                    using var jsResp = await _http.GetAsync(jsUrl, ct);
-                    if (!jsResp.IsSuccessStatusCode) continue;
-                    string js = Encoding.UTF8.GetString(await jsResp.Content.ReadAsByteArrayAsync(ct));
-                    var jwtMatch = JwtRegex().Match(js);
-                    if (jwtMatch.Success)
+                    using var pageReq = new HttpRequestMessage(HttpMethod.Get, entryUrl);
+                    using var pageResp = await _http.SendAsync(pageReq, ct);
+                    if (!pageResp.IsSuccessStatusCode) continue;
+                    string html = Encoding.UTF8.GetString(await pageResp.Content.ReadAsByteArrayAsync(ct));
+
+                    var scriptMatches = AssetJsRegex().Matches(html);
+                    foreach (Match m in scriptMatches)
                     {
-                        _developerToken = jwtMatch.Value;
-                        _devTokenFetchedUtc = DateTimeOffset.UtcNow;
-                        SaveCachedDevToken();
-                        return _developerToken;
+                        string src = m.Groups[1].Value;
+                        string jsUrl = src.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                            ? src
+                            : "https://music.apple.com" + (src.StartsWith('/') ? src : "/" + src);
+                        try
+                        {
+                            using var jsResp = await _http.GetAsync(jsUrl, ct);
+                            if (!jsResp.IsSuccessStatusCode) continue;
+                            string js = Encoding.UTF8.GetString(await jsResp.Content.ReadAsByteArrayAsync(ct));
+                            string? bestJwt = PickAppleDeveloperJwt(js);
+                            if (!string.IsNullOrWhiteSpace(bestJwt))
+                            {
+                                _developerToken = bestJwt;
+                                _devTokenFetchedUtc = DateTimeOffset.UtcNow;
+                                SaveCachedDevToken();
+                                AppLogger.Log("AppleMusicApiService: extracted fresh Apple Developer JWT successfully.");
+                                return _developerToken;
+                            }
+                        }
+                        catch { }
                     }
                 }
                 catch { }
@@ -276,6 +309,50 @@ public sealed partial class AppleMusicApiService
             _tokenLock.Release();
         }
         return _developerToken;
+    }
+
+    /// <summary>
+    /// Matches ES256 Apple Developer JWTs regardless of JSON header key order ({"typ":"JWT","alg":"ES256",...}
+    /// or {"alg":"ES256","typ":"JWT",...}), preferring the WebPlayKid token.
+    /// </summary>
+    private static string? PickAppleDeveloperJwt(string js)
+    {
+        string? fallback = null;
+        foreach (Match m in GenericJwtRegex().Matches(js))
+        {
+            string token = m.Value;
+            var parts = token.Split('.');
+            if (parts.Length != 3) continue;
+
+            string? headerJson = DecodeBase64UrlToUtf8(parts[0]);
+            string? payloadJson = DecodeBase64UrlToUtf8(parts[1]);
+            if (headerJson is null || payloadJson is null) continue;
+
+            if (!headerJson.Contains("ES256", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!payloadJson.Contains("apple.com", StringComparison.OrdinalIgnoreCase)
+                && !payloadJson.Contains("AMPWebPlay", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (headerJson.Contains("WebPlayKid", StringComparison.OrdinalIgnoreCase)
+                || payloadJson.Contains("AMPWebPlay", StringComparison.OrdinalIgnoreCase))
+            {
+                return token;
+            }
+            fallback ??= token;
+        }
+        return fallback;
+    }
+
+    private static string? DecodeBase64UrlToUtf8(string b64Url)
+    {
+        try
+        {
+            string s = b64Url.Replace('-', '+').Replace('_', '/');
+            int pad = (4 - (s.Length % 4)) % 4;
+            if (pad > 0) s += new string('=', pad);
+            return Encoding.UTF8.GetString(Convert.FromBase64String(s));
+        }
+        catch { return null; }
     }
 
     private HttpRequestMessage CreateAmpRequest(string url, string devToken)
@@ -340,6 +417,6 @@ public sealed partial class AppleMusicApiService
     [GeneratedRegex(@"src=""([^""]*assets/index[^""]*\.js)""", RegexOptions.IgnoreCase)]
     private static partial Regex AssetJsRegex();
 
-    [GeneratedRegex(@"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")]
-    private static partial Regex JwtRegex();
+    [GeneratedRegex(@"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{20,}")]
+    private static partial Regex GenericJwtRegex();
 }
