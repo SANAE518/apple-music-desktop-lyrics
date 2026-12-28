@@ -10,6 +10,9 @@ namespace AppleMusicLyrics.Services;
 /// </summary>
 public sealed class AppleMusicCacheService : IDisposable
 {
+    private const int MaxMetadataEntries = 500;
+    private const int TrimTargetEntries = 400;
+
     private readonly HttpClient _http;
     private readonly ConcurrentDictionary<string, CatalogTrackInfo> _catalogInfoCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _songKeyToCatalogId = new(StringComparer.OrdinalIgnoreCase);
@@ -268,6 +271,27 @@ public sealed class AppleMusicCacheService : IDisposable
                 catch { }
             }
         }
+        TrimMemoryMetadataCaches();
+    }
+
+    private void TrimMemoryMetadataCaches()
+    {
+        if (_catalogInfoCache.Count > MaxMetadataEntries)
+        {
+            int removeCount = _catalogInfoCache.Count - TrimTargetEntries;
+            foreach (var key in _catalogInfoCache.Keys.Take(removeCount).ToList())
+            {
+                _catalogInfoCache.TryRemove(key, out _);
+            }
+        }
+        if (_songKeyToCatalogId.Count > MaxMetadataEntries)
+        {
+            int removeCount = _songKeyToCatalogId.Count - TrimTargetEntries;
+            foreach (var key in _songKeyToCatalogId.Keys.Take(removeCount).ToList())
+            {
+                _songKeyToCatalogId.TryRemove(key, out _);
+            }
+        }
     }
 
     public (LyricDocumentDto? Doc, string? CatalogId) TryFindVerifiedLocalMatchInstant(PlaybackSnapshot playback)
@@ -504,6 +528,7 @@ public sealed class AppleMusicCacheService : IDisposable
         });
 
         await Task.WhenAll(tasks);
+        TrimMemoryMetadataCaches();
         SaveDiskCache();
     }
 
@@ -553,6 +578,7 @@ public sealed class AppleMusicCacheService : IDisposable
         });
 
         await Task.WhenAll(tasks);
+        TrimMemoryMetadataCaches();
         if (foundId is not null) SaveDiskCache();
         return foundId;
     }
@@ -577,6 +603,7 @@ public sealed class AppleMusicCacheService : IDisposable
                     if (info is not null) _catalogInfoCache[p.Name] = info;
                 }
             }
+            TrimMemoryMetadataCaches();
         }
         catch { }
     }

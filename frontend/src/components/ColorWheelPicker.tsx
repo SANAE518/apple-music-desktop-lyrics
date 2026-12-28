@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Plus, Palette } from 'lucide-react';
-import { argbHexToRgba, rgbaToArgbHex, type BackdropStyle } from '../types';
+import { applyBrightnessAndAlpha, argbHexToRgba, rgbaToArgbHex, type BackdropStyle } from '../types';
 import { ToggleSwitch } from './ToggleSwitch';
 
 interface ColorWheelPickerProps {
@@ -189,9 +189,13 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
   const handleBrightnessChange = (vPct: number) => {
     const nextRgb = hsvToRgb(hsv.h, hsv.s, Math.max(0, Math.min(1, vPct / 100)));
     const nextHex = rgbToHex(nextRgb.r, nextRgb.g, nextRgb.b);
-    if (useSystemAccent) onToggleSystemAccent(false);
+    // Keep system accent enabled when user only adjusts brightness so folded accent responds live!
     emitLiveArgb(rgbaToArgbHex(nextHex, backdropStyle === 'opaque' ? 255 : alpha255));
   };
+
+  const foldedAccentRgb = argbHexToRgba(
+    applyBrightnessAndAlpha(systemAccentHex || '#0078D4', activeArgb, backdropStyle === 'opaque')
+  ).hexRgb;
 
   // Compute thumb coordinates on wheel
   const rad = (hsv.h * Math.PI) / 180;
@@ -222,7 +226,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
       </div>
 
       {/* Circular HSV Color Wheel + HEX Input + Brightness */}
-      <div className={`wheel-panel ${useSystemAccent ? 'is-dimmed' : ''}`}>
+      <div className={`wheel-panel ${useSystemAccent ? 'is-accent-follow' : ''}`}>
         <div className="wheel-wrap" style={{ width: WHEEL_SIZE, height: WHEEL_SIZE }}>
           <canvas
             ref={canvasRef}
@@ -244,11 +248,15 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
 
         <div className="wheel-controls">
           <div className="hex-input-row">
-            <span className="color-preview-chip" style={{ background: useSystemAccent ? systemAccentHex : hexRgb }} />
+            <span
+              className="color-preview-chip"
+              style={{ background: useSystemAccent ? foldedAccentRgb : hexRgb }}
+              title={useSystemAccent ? `折算后实际底色 ${foldedAccentRgb}` : hexRgb}
+            />
             <input
               type="text"
               className={`hex-input ${hexInvalid ? 'is-invalid' : ''}`}
-              value={hexInput}
+              value={useSystemAccent ? foldedAccentRgb : hexInput}
               maxLength={7}
               placeholder="#RRGGBB"
               onChange={(e) => handleHexChange(e.target.value)}
@@ -257,12 +265,18 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
             <button
               type="button"
               className="mini-action primary"
-              onClick={() => onSaveColorSlot(useSystemAccent ? systemAccentHex : hexRgb)}
+              onClick={() => onSaveColorSlot(useSystemAccent ? foldedAccentRgb : hexRgb)}
               title="将当前颜色保存到 5 个自选色槽（满 5 个后自动覆盖最早一格）"
             >
               <Plus size={12} /> 存色
             </button>
           </div>
+
+          {useSystemAccent && (
+            <div className="accent-fold-hint">
+              已按下方亮度（{Math.round(hsv.v * 100)}%）与透明度折算系统主题色，防止泛白刺眼
+            </div>
+          )}
 
           <div className="slider-row">
             <div className="slider-label">

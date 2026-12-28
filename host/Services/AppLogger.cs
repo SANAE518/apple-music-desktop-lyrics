@@ -46,11 +46,55 @@ public static partial class AppLogger
         get
         {
             var ver = Assembly.GetExecutingAssembly().GetName().Version;
-            return ver is not null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.6.0";
+            return ver is not null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.6.1";
         }
     }
 
-    public static string ReadEmbeddedChangelog()
+    /// <summary>
+    /// Reads the concise in-app release summary embedded for the Settings -> About -> What's New dialog
+    /// (new feature titles only, fixes collapsed to "修复了部分bug", visual/animation tweaks collapsed to "优化了部分显示效果").
+    /// </summary>
+    public static string ReadEmbeddedBriefChangelog()
+    {
+        try
+        {
+            var asm = Assembly.GetExecutingAssembly();
+            using var stream = asm.GetManifestResourceStream("AppleMusicLyrics.CHANGELOG.brief.md");
+            if (stream is not null)
+            {
+                using var sr = new StreamReader(stream, System.Text.Encoding.UTF8);
+                var txt = sr.ReadToEnd();
+                if (!string.IsNullOrWhiteSpace(txt)) return txt;
+            }
+        }
+        catch { }
+
+        try
+        {
+            string[] candidates =
+            [
+                Path.Combine(AppContext.BaseDirectory, "Assets", "CHANGELOG.brief.md"),
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "Assets", "CHANGELOG.brief.md")),
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "host", "Assets", "CHANGELOG.brief.md"))
+            ];
+            foreach (var p in candidates)
+            {
+                if (File.Exists(p))
+                {
+                    var txt = File.ReadAllText(p, System.Text.Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(txt)) return txt;
+                }
+            }
+        }
+        catch { }
+
+        return ReadEmbeddedDetailedChangelog();
+    }
+
+    /// <summary>
+    /// Reads the full detailed CHANGELOG.md (identical to GitHub) embedded in the executable.
+    /// </summary>
+    public static string ReadEmbeddedDetailedChangelog()
     {
         try
         {
@@ -85,6 +129,43 @@ public static partial class AppLogger
         catch { }
 
         return string.Empty;
+    }
+
+    public static string ReadEmbeddedChangelog() => ReadEmbeddedDetailedChangelog();
+
+    /// <summary>
+    /// Materializes the full GitHub-identical CHANGELOG.md into a UTF-8 BOM Windows CRLF `.txt` file
+    /// under %APPDATA%\AppleMusicLyrics\ and opens it with the user's default text viewer (e.g. Notepad).
+    /// </summary>
+    public static string? OpenDetailedChangelogTxt()
+    {
+        try
+        {
+            string fullText = ReadEmbeddedDetailedChangelog();
+            if (string.IsNullOrWhiteSpace(fullText))
+                fullText = $"Apple Music 桌面歌词 v{AppVersion} 详细更新内容暂不可用，请访问 GitHub Releases 查看。";
+
+            string normalized = fullText.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n");
+            string appDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "AppleMusicLyrics"
+            );
+            Directory.CreateDirectory(appDir);
+            string txtPath = Path.Combine(appDir, $"AppleMusicLyrics_v{AppVersion}_详细更新内容.txt");
+            File.WriteAllText(txtPath, normalized, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = txtPath,
+                UseShellExecute = true
+            });
+            return txtPath;
+        }
+        catch (Exception ex)
+        {
+            Log($"OpenDetailedChangelogTxt failed: {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>

@@ -23,6 +23,11 @@ import {
   Mail,
   FileText,
   X,
+  Plus,
+  Pencil,
+  ArrowUp,
+  ArrowDown,
+  Globe,
 } from 'lucide-react';
 import {
   formatBytes,
@@ -33,6 +38,7 @@ import {
   type AutoCalibrationStatus,
   type BackdropStyle,
   type CacheStats,
+  type CustomLyricsSourceConfig,
   type DefaultLyricsSource,
   type LayoutMode,
   type PlaybackSnapshot,
@@ -44,6 +50,7 @@ import { clearRomajiCache } from '../services/romajiService';
 import { ColorWheelPicker } from './ColorWheelPicker';
 import { ToggleSwitch } from './ToggleSwitch';
 import authorAvatar from '../assets/author-avatar.jpg';
+import authorVoiceUrl from '../assets/kagamisamalove.mp3';
 
 export type SettingsCategory = 'appearance' | 'lyrics' | 'sources' | 'maintenance' | 'about';
 
@@ -59,13 +66,45 @@ interface SettingsPanelProps {
   onNotify?: (message: string) => void;
 }
 
+// v1.6.1 Req #2: Factory default source order -> AMLL word-by-word FIRST, then Apple Official, then NetEase/QQ/LRCLIB
 const DEFAULT_SOURCE_OPTIONS: { id: DefaultLyricsSource; label: string }[] = [
-  { id: 'apple-api', label: 'Apple 官方' },
   { id: 'amll-db', label: 'AMLL 逐字' },
+  { id: 'apple-api', label: 'Apple 官方' },
   { id: 'netease', label: '网易云' },
   { id: 'qq', label: 'QQ 音乐' },
   { id: 'lrclib', label: 'LRCLIB' },
 ];
+
+interface CustomSourceDraft {
+  id: string;
+  name: string;
+  urlTemplate: string;
+  format: 'auto' | 'ttml' | 'lrc' | 'json';
+  jsonLyricPath: string;
+  jsonTranslationPath: string;
+  jsonRomajiPath: string;
+  headersText: string;
+  enabled: boolean;
+}
+
+function headersObjToText(headers?: Record<string, string>): string {
+  if (!headers) return '';
+  return Object.entries(headers)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n');
+}
+
+function headersTextToObj(text: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const idx = rawLine.indexOf(':');
+    if (idx <= 0) continue;
+    const k = rawLine.slice(0, idx).trim();
+    const v = rawLine.slice(idx + 1).trim();
+    if (k) result[k] = v;
+  }
+  return result;
+}
 
 interface ChangelogEntry {
   title: string;
@@ -94,7 +133,7 @@ function parseChangelogMarkdown(raw: string): ChangelogEntry[] {
       current.summary = line.slice(2).trim();
     } else if (line.startsWith('- ') && current) {
       if (!currentGroup) {
-        currentGroup = { heading: '更新内容', items: [] };
+        currentGroup = { heading: '', items: [] };
         current.groups.push(currentGroup);
       }
       currentGroup.items.push(line.slice(2).trim());
@@ -103,16 +142,23 @@ function parseChangelogMarkdown(raw: string): ChangelogEntry[] {
   return entries;
 }
 
-function renderInlineMarkdown(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+function renderCodeOnly(text: string): React.ReactNode {
+  const parts = text.split(/(`[^`]+`)/g);
   return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**')) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
     if (part.startsWith('`') && part.endsWith('`')) {
       return <code key={idx}>{part.slice(1, -1)}</code>;
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={idx}>{renderCodeOnly(part.slice(2, -2))}</strong>;
+    }
+    return <React.Fragment key={idx}>{renderCodeOnly(part)}</React.Fragment>;
   });
 }
 
@@ -158,6 +204,83 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [showManualToken, setShowManualToken] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [customSourceDraft, setCustomSourceDraft] = useState<CustomSourceDraft | null>(null);
+  const [customSourceError, setCustomSourceError] = useState('');
+  const [authorBubbleVisible, setAuthorBubbleVisible] = useState(false);
+  const authorAudioRef = useRef<HTMLAudioElement | null>(null);
+  const authorAudioPlayingRef = useRef(false);
+  const authorAudioCleanupRef = useRef<(() => void) | null>(null);
+
+  const stopAuthorVoice = useCallback(() => {
+    if (authorAudioCleanupRef.current) {
+      authorAudioCleanupRef.current();
+      authorAudioCleanupRef.current = null;
+    }
+    const audio = authorAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.src = '';
+      } catch {
+        // Ignore
+      }
+      authorAudioRef.current = null;
+    }
+    authorAudioPlayingRef.current = false;
+    setAuthorBubbleVisible(false);
+  }, []);
+
+  const handleAuthorAvatarClick = useCallback(() => {
+    if (authorAudioPlayingRef.current) return;
+    authorAudioPlayingRef.current = true;
+    setAuthorBubbleVisible(true);
+
+    const audio = new Audio(authorVoiceUrl);
+    audio.preload = 'auto';
+    authorAudioRef.current = audio;
+
+    const finish = () => {
+      if (authorAudioRef.current === audio) {
+        stopAuthorVoice();
+      }
+    };
+
+    audio.addEventListener('ended', finish);
+    audio.addEventListener('error', finish);
+    authorAudioCleanupRef.current = () => {
+      audio.removeEventListener('ended', finish);
+      audio.removeEventListener('error', finish);
+    };
+
+    try {
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          finish();
+        });
+      }
+    } catch {
+      finish();
+    }
+  }, [stopAuthorVoice]);
+
+  useEffect(() => {
+    if (activeCategory !== 'about') {
+      stopAuthorVoice();
+    }
+  }, [activeCategory, stopAuthorVoice]);
+
+  useEffect(() => {
+    const onWindowHide = () => stopAuthorVoice();
+    window.addEventListener('pagehide', onWindowHide);
+    window.addEventListener('beforeunload', onWindowHide);
+    return () => {
+      window.removeEventListener('pagehide', onWindowHide);
+      window.removeEventListener('beforeunload', onWindowHide);
+      stopAuthorVoice();
+    };
+  }, [stopAuthorVoice]);
 
   // v1.6 (P0 #2): requestAnimationFrame coalesced preview + clean commit on pointer-up (eliminates slider stutter!)
   const pendingPreviewRef = useRef<Record<string, unknown> | null>(null);
@@ -255,9 +378,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   );
   const blurStrengthLabel =
     currentBlurStrength === 0
-      ? '清透无模糊'
-      : currentBlurStrength <= 25
-        ? '轻微模糊'
+      ? '无模糊'
+      : currentBlurStrength <= 20
+        ? '轻柔微糊'
         : currentBlurStrength <= 65
           ? '标准毛玻璃'
           : currentBlurStrength <= 85
@@ -287,6 +410,108 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     postToHost('set-apple-token', { token: manualTokenInput.trim() });
     setManualTokenInput('');
     setShowManualToken(false);
+  };
+
+  const customSources = useMemo<CustomLyricsSourceConfig[]>(
+    () => (config.customLyricsSources || []).slice().sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100)),
+    [config.customLyricsSources]
+  );
+
+  const allSourceOptions = useMemo(() => {
+    const enabledCustom = customSources
+      .filter((s) => s.enabled && s.id && s.name)
+      .map((s) => ({ id: s.id as DefaultLyricsSource, label: s.name }));
+    return [...DEFAULT_SOURCE_OPTIONS, ...enabledCustom];
+  }, [customSources]);
+
+  const commitCustomSources = (nextList: CustomLyricsSourceConfig[]) => {
+    const normalized = nextList.map((s, i) => ({ ...s, priority: i + 1 }));
+    patch({ customLyricsSources: normalized });
+  };
+
+  const openAddCustomSource = () => {
+    setCustomSourceError('');
+    setCustomSourceDraft({
+      id: '',
+      name: '',
+      urlTemplate: '',
+      format: 'auto',
+      jsonLyricPath: '',
+      jsonTranslationPath: '',
+      jsonRomajiPath: '',
+      headersText: '',
+      enabled: true,
+    });
+  };
+
+  const openEditCustomSource = (src: CustomLyricsSourceConfig) => {
+    setCustomSourceError('');
+    setCustomSourceDraft({
+      id: src.id,
+      name: src.name,
+      urlTemplate: src.urlTemplate,
+      format: src.format || 'auto',
+      jsonLyricPath: src.jsonLyricPath || '',
+      jsonTranslationPath: src.jsonTranslationPath || '',
+      jsonRomajiPath: src.jsonRomajiPath || '',
+      headersText: headersObjToText(src.headers),
+      enabled: src.enabled !== false,
+    });
+  };
+
+  const handleSaveCustomSource = () => {
+    if (!customSourceDraft) return;
+    const name = customSourceDraft.name.trim();
+    const urlTemplate = customSourceDraft.urlTemplate.trim();
+    if (!name) {
+      setCustomSourceError('请输入自定义歌词源名称');
+      return;
+    }
+    if (!/^https?:\/\//i.test(urlTemplate)) {
+      setCustomSourceError('请求 URL 模板必须以 https:// 或 http:// 开头');
+      return;
+    }
+
+    const nextItem: CustomLyricsSourceConfig = {
+      id:
+        customSourceDraft.id ||
+        `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      urlTemplate,
+      format: customSourceDraft.format || 'auto',
+      jsonLyricPath: customSourceDraft.jsonLyricPath.trim(),
+      jsonTranslationPath: customSourceDraft.jsonTranslationPath.trim(),
+      jsonRomajiPath: customSourceDraft.jsonRomajiPath.trim(),
+      headers: headersTextToObj(customSourceDraft.headersText),
+      enabled: customSourceDraft.enabled,
+      priority: customSources.length + 1,
+    };
+
+    const existsIdx = customSources.findIndex((s) => s.id === nextItem.id);
+    const nextList =
+      existsIdx >= 0
+        ? customSources.map((s, i) => (i === existsIdx ? { ...nextItem, priority: i + 1 } : s))
+        : [...customSources, nextItem];
+
+    commitCustomSources(nextList);
+    setCustomSourceDraft(null);
+    setCustomSourceError('');
+    onNotify?.(existsIdx >= 0 ? `已更新自定义歌词源「${name}」` : `已添加自定义歌词源「${name}」`);
+  };
+
+  const handleMoveCustomSource = (idx: number, delta: -1 | 1) => {
+    const target = idx + delta;
+    if (target < 0 || target >= customSources.length) return;
+    const copy = customSources.slice();
+    const [moved] = copy.splice(idx, 1);
+    copy.splice(target, 0, moved);
+    commitCustomSources(copy);
+  };
+
+  const handleDeleteCustomSource = (id: string, name: string) => {
+    const next = customSources.filter((s) => s.id !== id);
+    commitCustomSources(next);
+    onNotify?.(`已删除自定义歌词源「${name}」`);
   };
 
   const canShowFeedback =
@@ -346,8 +571,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     onKeyUp={commitPreview}
                   />
                   <div className="slider-ticks">
-                    <span>0% 清透卸载模糊</span>
-                    <span>50% 标准</span>
+                    <span>0% 无模糊</span>
+                    <span>50% 标准毛玻璃</span>
                     <span>100% 强磨砂</span>
                   </div>
                 </div>
@@ -756,10 +981,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
 
               <div className="setting-row compact">
-                <span className="setting-title">对齐方式（自动按左/右屏镜像）</span>
-                <div className="mini-seg">
+                <span className="setting-title">对齐方式（自动/镜像保留双声部错位）</span>
+                <div className="mini-seg" role="group" aria-label="对齐方式">
                   <button
                     type="button"
+                    data-align-mode="auto"
                     className={config.textAlign === 'auto' ? 'active' : ''}
                     onClick={() => patch({ textAlign: 'auto' })}
                     title="左半屏主左副右，右半屏主右副左"
@@ -768,6 +994,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </button>
                   <button
                     type="button"
+                    data-align-mode="mirror"
+                    className={config.textAlign === 'mirror' ? 'active' : ''}
+                    onClick={() => patch({ textAlign: 'mirror' })}
+                    title="保留双声部左右错位，但左右方向与自动相反"
+                  >
+                    镜像
+                  </button>
+                  <button
+                    type="button"
+                    data-align-mode="left"
                     className={config.textAlign === 'left' ? 'active' : ''}
                     onClick={() => patch({ textAlign: 'left' })}
                   >
@@ -775,6 +1011,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </button>
                   <button
                     type="button"
+                    data-align-mode="center"
                     className={config.textAlign === 'center' ? 'active' : ''}
                     onClick={() => patch({ textAlign: 'center' })}
                   >
@@ -782,6 +1019,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </button>
                   <button
                     type="button"
+                    data-align-mode="right"
                     className={config.textAlign === 'right' ? 'active' : ''}
                     onClick={() => patch({ textAlign: 'right' })}
                   >
@@ -899,21 +1137,112 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <div className="setting-meta">
                   <div className="setting-title">默认歌词来源</div>
                   <div className="setting-desc">
-                    切歌时优先采用所选来源，未命中再自动按兜底顺序补齐（切换后立即重拉当前歌曲）
+                    默认按「AMLL 逐字 → Apple 官方 → 网易云 / QQ / LRCLIB → 自定义源」顺位检索，可自选首推源（切换后立即重拉当前歌曲）
                   </div>
                 </div>
-                <div className="segmented-grid cols-5">
-                  {DEFAULT_SOURCE_OPTIONS.map((opt) => (
+                <div className="source-pill-grid" data-testid="default-source-grid">
+                  {allSourceOptions.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
-                      className={`seg-btn ${(config.defaultLyricsSource || 'apple-api') === opt.id ? 'active' : ''}`}
+                      data-source-id={opt.id}
+                      className={`seg-btn ${(config.defaultLyricsSource || 'amll-db') === opt.id ? 'active' : ''}`}
                       onClick={() => patch({ defaultLyricsSource: opt.id })}
                     >
                       {opt.label}
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="custom-sources-block">
+                <div className="custom-sources-head">
+                  <div className="setting-meta">
+                    <div className="setting-title">
+                      <Globe size={13} />
+                      <span>自定义歌词来源</span>
+                    </div>
+                    <div className="setting-desc">
+                      支持 URL 模板（{'{title}'} / {'{artist}'} / {'{album}'} / {'{duration}'} / {'{catalogId}'}）、自定义请求头与 TTML / LRC / JSON 映射
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="mini-action primary"
+                    data-action="add-custom-source"
+                    onClick={openAddCustomSource}
+                  >
+                    <Plus size={13} /> 添加自定义来源
+                  </button>
+                </div>
+
+                {customSources.length === 0 ? (
+                  <div className="custom-sources-empty">
+                    尚未添加自定义歌词源。添加后可启用、排序并设为默认歌词来源。
+                  </div>
+                ) : (
+                  <div className="custom-sources-list">
+                    {customSources.map((src, idx) => (
+                      <div key={src.id} className={`custom-source-item ${src.enabled ? '' : 'is-disabled'}`}>
+                        <div className="custom-source-info">
+                          <div className="custom-source-name-row">
+                            <span className="custom-source-name">{src.name}</span>
+                            <span className="custom-source-badge">{(src.format || 'auto').toUpperCase()}</span>
+                          </div>
+                          <div className="custom-source-url" title={src.urlTemplate}>
+                            {src.urlTemplate}
+                          </div>
+                        </div>
+                        <div className="custom-source-actions">
+                          <ToggleSwitch
+                            checked={src.enabled !== false}
+                            onChange={(next) => {
+                              const updated = customSources.map((item) =>
+                                item.id === src.id ? { ...item, enabled: next } : item
+                              );
+                              commitCustomSources(updated);
+                            }}
+                            ariaLabel={`启用 ${src.name}`}
+                          />
+                          <button
+                            type="button"
+                            className="icon-mini-btn"
+                            disabled={idx === 0}
+                            title="上移优先级"
+                            onClick={() => handleMoveCustomSource(idx, -1)}
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-mini-btn"
+                            disabled={idx === customSources.length - 1}
+                            title="下移优先级"
+                            onClick={() => handleMoveCustomSource(idx, 1)}
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-mini-btn"
+                            title="编辑"
+                            onClick={() => openEditCustomSource(src)}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-mini-btn is-danger"
+                            title="删除"
+                            onClick={() => handleDeleteCustomSource(src.id, src.name)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="settings-rows">
@@ -1065,7 +1394,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <div className="about-brand-title-line">
                       <h4>Apple Music 桌面歌词</h4>
                       <span className="about-version-pill" data-testid="app-version-pill">
-                        v{appMeta.version || updateState.currentVersion || '1.6.0'}
+                        v{appMeta.version || updateState.currentVersion || '1.6.1'}
                       </span>
                     </div>
                     <span className="settings-card-sub">
@@ -1180,12 +1509,31 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             {/* Card 2: Author & Contact Info with Compact 40x40 Circular Avatar (Fig 13) */}
             <section className="settings-card">
               <div className="about-author-head">
-                <img
-                  className="about-author-avatar"
-                  src={authorAvatar}
-                  alt="作者头像"
-                  draggable={false}
-                />
+                <div className="about-author-avatar-wrap">
+                  <button
+                    type="button"
+                    className={`about-author-avatar-btn ${authorBubbleVisible ? 'is-speaking' : ''}`}
+                    data-action="author-avatar-voice"
+                    aria-label="作者头像"
+                    onClick={handleAuthorAvatarClick}
+                  >
+                    <img
+                      className="about-author-avatar"
+                      src={authorAvatar}
+                      alt="作者头像"
+                      draggable={false}
+                    />
+                  </button>
+                  <div
+                    className={`about-author-bubble ${authorBubbleVisible ? 'is-visible' : ''}`}
+                    data-testid="author-voice-bubble"
+                    role="status"
+                    aria-live="polite"
+                    aria-hidden={!authorBubbleVisible}
+                  >
+                    おっす~
+                  </div>
+                </div>
                 <div className="about-author-meta">
                   <h4>作者与联系方式</h4>
                   <span className="settings-card-sub">
@@ -1398,7 +1746,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <div className="confirm-card settings-dialog-card changelog-modal-card" role="dialog" aria-label="更新内容">
             <div className="changelog-modal-head">
               <div className="confirm-title">
-                <FileText size={16} /> 更新内容（当前 v{appMeta.version || '1.6.0'}）
+                <FileText size={16} /> 更新内容（当前 v{appMeta.version || '1.6.1'}）
               </div>
               <button
                 type="button"
@@ -1425,9 +1773,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <div key={entry.title} className="changelog-version-block">
                     <h5 className="changelog-version-title">{entry.title}</h5>
                     {entry.summary && <p className="changelog-version-summary">{entry.summary}</p>}
-                    {entry.groups.map((grp) => (
-                      <div key={grp.heading} className="changelog-group">
-                        <div className="changelog-group-title">{grp.heading}</div>
+                    {entry.groups.map((grp, gIdx) => (
+                      <div key={grp.heading || `g-${gIdx}`} className="changelog-group">
+                        {grp.heading && <div className="changelog-group-title">{grp.heading}</div>}
                         <ul className="changelog-list">
                           {grp.items.map((item, idx) => (
                             <li key={idx}>{renderInlineMarkdown(item)}</li>
@@ -1444,10 +1792,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               )}
             </div>
 
-            <div className="confirm-actions">
+            <div className="confirm-actions changelog-modal-actions">
               <button
                 type="button"
                 className="mini-action"
+                data-action="open-github-releases"
                 onClick={() =>
                   openExternal(
                     `${appMeta.repoUrl || 'https://github.com/SANAE518/apple-music-desktop-lyrics'}/releases`
@@ -1458,10 +1807,160 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </button>
               <button
                 type="button"
+                className="mini-action"
+                data-action="open-detailed-changelog"
+                onClick={() => postToHost('open-detailed-changelog')}
+              >
+                <FileText size={13} /> 查看详细更新内容
+              </button>
+              <button
+                type="button"
                 className="mini-action primary"
                 onClick={() => setChangelogOpen(false)}
               >
                 关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Lyrics Source Add / Edit Modal (v1.6.1 Req #2) */}
+      {customSourceDraft && (
+        <div
+          className="confirm-overlay"
+          onMouseDown={(e) => e.target === e.currentTarget && setCustomSourceDraft(null)}
+        >
+          <div className="confirm-card settings-dialog-card custom-source-modal" role="dialog" aria-label="自定义歌词来源">
+            <div className="changelog-modal-head">
+              <div className="confirm-title">
+                <Globe size={16} /> {customSourceDraft.id ? '编辑自定义歌词来源' : '添加自定义歌词来源'}
+              </div>
+              <button
+                type="button"
+                className="crash-modal-close"
+                aria-label="关闭"
+                onClick={() => setCustomSourceDraft(null)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="custom-source-form">
+              <label className="cs-field">
+                <span>来源名称 *</span>
+                <input
+                  type="text"
+                  placeholder="例如：自建 TTML 镜像 / 个人歌词 API"
+                  value={customSourceDraft.name}
+                  onChange={(e) =>
+                    setCustomSourceDraft({ ...customSourceDraft, name: e.target.value })
+                  }
+                />
+              </label>
+
+              <label className="cs-field">
+                <span>请求 URL 模板 *</span>
+                <input
+                  type="text"
+                  placeholder="https://example.com/api/lyrics?title={title}&artist={artist}&duration={duration}"
+                  value={customSourceDraft.urlTemplate}
+                  onChange={(e) =>
+                    setCustomSourceDraft({ ...customSourceDraft, urlTemplate: e.target.value })
+                  }
+                />
+                <small>
+                  可用占位符：{'{title}'}、{'{artist}'}、{'{album}'}、{'{duration}'}（秒）、{'{durationMs}'}、{'{catalogId}'}
+                </small>
+              </label>
+
+              <div className="cs-field">
+                <span>响应解析格式</span>
+                <div className="segmented-grid cols-4">
+                  {(['auto', 'ttml', 'lrc', 'json'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      className={`seg-btn ${customSourceDraft.format === fmt ? 'active' : ''}`}
+                      onClick={() => setCustomSourceDraft({ ...customSourceDraft, format: fmt })}
+                    >
+                      {fmt === 'auto' ? '自动识别' : fmt.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(customSourceDraft.format === 'json' || customSourceDraft.format === 'auto') && (
+                <div className="cs-json-grid">
+                  <label className="cs-field">
+                    <span>JSON 歌词字段路径（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="如 data.lyric 或 lrc.lyric"
+                      value={customSourceDraft.jsonLyricPath}
+                      onChange={(e) =>
+                        setCustomSourceDraft({ ...customSourceDraft, jsonLyricPath: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label className="cs-field">
+                    <span>JSON 译文字段路径（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="如 data.translation"
+                      value={customSourceDraft.jsonTranslationPath}
+                      onChange={(e) =>
+                        setCustomSourceDraft({
+                          ...customSourceDraft,
+                          jsonTranslationPath: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="cs-field">
+                    <span>JSON 音译字段路径（可选）</span>
+                    <input
+                      type="text"
+                      placeholder="如 data.romaji"
+                      value={customSourceDraft.jsonRomajiPath}
+                      onChange={(e) =>
+                        setCustomSourceDraft({ ...customSourceDraft, jsonRomajiPath: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+              )}
+
+              <label className="cs-field">
+                <span>自定义请求头（可选，每行一条 Key: Value）</span>
+                <textarea
+                  rows={2}
+                  placeholder={'Authorization: Bearer your-token\nX-Api-Key: 123456'}
+                  value={customSourceDraft.headersText}
+                  onChange={(e) =>
+                    setCustomSourceDraft({ ...customSourceDraft, headersText: e.target.value })
+                  }
+                />
+              </label>
+
+              {customSourceError && <div className="cs-error">{customSourceError}</div>}
+            </div>
+
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="mini-action"
+                onClick={() => setCustomSourceDraft(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="mini-action primary"
+                data-action="save-custom-source"
+                onClick={handleSaveCustomSource}
+              >
+                保存来源
               </button>
             </div>
           </div>

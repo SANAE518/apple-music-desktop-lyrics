@@ -1,9 +1,10 @@
 {
-  "configVersion": 7,
+  "configVersion": 8,
   "layoutMode": "dock-right",
   "screenSide": "right",
   "dockWidthPercent": 24,
-  "defaultLyricsSource": "apple-api",
+  "defaultLyricsSource": "amll-db",
+  "customLyricsSources": [],
   "floatingX": 100,
   "floatingY": 80,
   "floatingWidth": 460,

@@ -3,9 +3,22 @@ export type BackdropStyle = 'normal' | 'clear' | 'opaque' | 'blur' | 'acrylic';
 export type AnimationMode = 'fluid' | 'smooth';
 export type FrameRateMode = 60 | 120;
 export type ScreenSide = 'left' | 'right';
-export type TextAlignMode = 'auto' | 'left' | 'center' | 'right';
+export type TextAlignMode = 'auto' | 'mirror' | 'left' | 'center' | 'right';
 
-export type DefaultLyricsSource = 'apple-api' | 'amll-db' | 'netease' | 'qq' | 'lrclib';
+export type DefaultLyricsSource = 'amll-db' | 'apple-api' | 'netease' | 'qq' | 'lrclib' | string;
+
+export interface CustomLyricsSourceConfig {
+  id: string;
+  name: string;
+  urlTemplate: string;
+  format: 'auto' | 'ttml' | 'lrc' | 'json';
+  jsonLyricPath?: string;
+  jsonTranslationPath?: string;
+  jsonRomajiPath?: string;
+  headers?: Record<string, string>;
+  enabled: boolean;
+  priority: number;
+}
 
 export interface AppConfig {
   configVersion?: number;
@@ -13,6 +26,7 @@ export interface AppConfig {
   screenSide?: ScreenSide;
   dockWidthPercent: number;
   defaultLyricsSource?: DefaultLyricsSource;
+  customLyricsSources?: CustomLyricsSourceConfig[];
   floatingX: number;
   floatingY: number;
   floatingWidth: number;
@@ -156,6 +170,7 @@ export interface LyricLineDto {
 }
 
 export interface LyricDocumentDto {
+  requestId?: number;
   songKey: string;
   primarySource: string;
   translationSource?: string | null;
@@ -187,11 +202,12 @@ export interface LyricSearchCandidate {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  configVersion: 7,
+  configVersion: 8,
   layoutMode: 'dock-right',
   screenSide: 'right',
   dockWidthPercent: 24,
-  defaultLyricsSource: 'apple-api',
+  defaultLyricsSource: 'amll-db',
+  customLyricsSources: [],
   floatingX: 100,
   floatingY: 80,
   floatingWidth: 460,
@@ -239,7 +255,29 @@ export function resolveEffectiveAlign(cfg: AppConfig): 'left' | 'center' | 'righ
   }
   const side: ScreenSide =
     cfg.screenSide || (cfg.layoutMode === 'dock-left' ? 'left' : 'right');
+  if (cfg.textAlign === 'mirror') {
+    return side === 'right' ? 'left' : 'right';
+  }
   return side === 'right' ? 'right' : 'left';
+}
+
+export function applyBrightnessAndAlpha(
+  accentHex: string,
+  referenceArgbHex: string,
+  forceOpaque = false
+): string {
+  const ref = argbHexToRgba(referenceArgbHex);
+  const acc = argbHexToRgba(accentHex || '#0078D4');
+  const refV = Math.max(ref.r, ref.g, ref.b) / 255;
+  const accMax = Math.max(acc.r, acc.g, acc.b) / 255;
+  const scale = accMax > 0.001 ? Math.max(0.04, Math.min(1, refV / accMax)) : 0.15;
+  const toHex = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n)))
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  const rgbHex = `#${toHex(acc.r * scale)}${toHex(acc.g * scale)}${toHex(acc.b * scale)}`;
+  return rgbaToArgbHex(rgbHex, forceOpaque ? 255 : ref.alpha255);
 }
 
 export function getActiveArgb(cfg: AppConfig): string {
@@ -257,10 +295,11 @@ export function getEffectiveArgb(cfg: AppConfig): string {
   if (!cfg.useSystemAccent || cfg.backdropStyle === 'normal' || cfg.backdropStyle === 'clear') {
     return raw;
   }
-  const { alpha255 } = argbHexToRgba(raw);
-  const sysRgb = (cfg.systemAccentHex || '#0078D4').replace('#', '').slice(0, 6);
-  const a = cfg.backdropStyle === 'opaque' ? 255 : alpha255;
-  return rgbaToArgbHex('#' + sysRgb, a);
+  return applyBrightnessAndAlpha(
+    cfg.systemAccentHex || '#0078D4',
+    raw,
+    cfg.backdropStyle === 'opaque'
+  );
 }
 
 export function argbHexToRgba(hex: string): { r: number; g: number; b: number; a: number; hexRgb: string; alpha255: number } {

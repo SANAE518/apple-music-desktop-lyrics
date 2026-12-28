@@ -18,10 +18,10 @@
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
 
     <!-- Windows PE Version Metadata (Section 4.2.2) -->
-    <Version>1.6.0</Version>
-    <AssemblyVersion>1.6.0.0</AssemblyVersion>
-    <FileVersion>1.6.0.0</FileVersion>
-    <InformationalVersion>1.6.0</InformationalVersion>
+    <Version>1.6.1</Version>
+    <AssemblyVersion>1.6.1.0</AssemblyVersion>
+    <FileVersion>1.6.1.0</FileVersion>
+    <InformationalVersion>1.6.1</InformationalVersion>
     <Product>Apple Music 桌面歌词</Product>
     <AssemblyTitle>Apple Music 桌面歌词</AssemblyTitle>
     <Description>Lightweight Apple Music Desktop Lyrics Extractor &amp; Viewer for Windows 11</Description>
@@ -38,6 +38,7 @@
     <EmbeddedResource Include="Assets\tray.ico" Condition="Exists('Assets\tray.ico')" />
     <EmbeddedResource Include="Assets\wwwroot.zip" Condition="Exists('Assets\wwwroot.zip')" />
     <EmbeddedResource Include="..\CHANGELOG.md" LogicalName="AppleMusicLyrics.CHANGELOG.md" Condition="Exists('..\CHANGELOG.md')" />
+    <EmbeddedResource Include="Assets\CHANGELOG.brief.md" LogicalName="AppleMusicLyrics.CHANGELOG.brief.md" Condition="Exists('Assets\CHANGELOG.brief.md')" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(EmbedWwwRootZip)' != 'true'">

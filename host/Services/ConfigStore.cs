@@ -127,6 +127,18 @@ public sealed class ConfigStore
             migrated = true;
         }
 
+        if (cfg.ConfigVersion < 8)
+        {
+            cfg.ConfigVersion = 8;
+            // v1.6.1 Req #2: Factory default source order is AMLL word-by-word -> Apple official -> others
+            if (string.IsNullOrWhiteSpace(cfg.DefaultLyricsSource)
+                || string.Equals(cfg.DefaultLyricsSource, "apple-api", StringComparison.OrdinalIgnoreCase))
+            {
+                cfg.DefaultLyricsSource = "amll-db";
+            }
+            migrated = true;
+        }
+
         cfg.CornerRadius = 0;
         cfg.DockWidthPercent = Math.Clamp(cfg.DockWidthPercent, 18.0, 50.0);
         cfg.FloatingWidth = Math.Max(260, cfg.FloatingWidth);
@@ -135,13 +147,16 @@ public sealed class ConfigStore
         cfg.TextShadowIntensity = Math.Clamp(cfg.TextShadowIntensity, 0.0, 1.5);
         cfg.BlurStrength = Math.Clamp(cfg.BlurStrength, 0, 100);
         cfg.GlobalOffsetMs = Math.Clamp(cfg.GlobalOffsetMs, -3000, 3000);
-        if (cfg.DefaultLyricsSource is not ("apple-api" or "amll-db" or "netease" or "qq" or "lrclib"))
-            cfg.DefaultLyricsSource = "apple-api";
+        cfg.CustomLyricsSources ??= new List<CustomLyricsSourceConfig>();
+        bool isValidCustomSource = !string.IsNullOrWhiteSpace(cfg.DefaultLyricsSource)
+            && cfg.CustomLyricsSources.Any(s => string.Equals(s.Id, cfg.DefaultLyricsSource, StringComparison.OrdinalIgnoreCase));
+        if (cfg.DefaultLyricsSource is not ("amll-db" or "apple-api" or "netease" or "qq" or "lrclib") && !isValidCustomSource)
+            cfg.DefaultLyricsSource = "amll-db";
         if (cfg.AnimationMode != "fluid" && cfg.AnimationMode != "smooth")
             cfg.AnimationMode = "fluid";
         if (cfg.FrameRateMode != 60 && cfg.FrameRateMode != 120)
             cfg.FrameRateMode = 60;
-        if (cfg.TextAlign != "auto" && cfg.TextAlign != "left" && cfg.TextAlign != "center" && cfg.TextAlign != "right")
+        if (cfg.TextAlign is not ("auto" or "mirror" or "left" or "center" or "right"))
             cfg.TextAlign = "auto";
         if (cfg.BackdropStyle is not ("normal" or "clear" or "opaque" or "blur" or "acrylic"))
             cfg.BackdropStyle = "normal";

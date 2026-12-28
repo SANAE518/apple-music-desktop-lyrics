@@ -38,6 +38,7 @@ public sealed class SmtcMediaService : IDisposable
     private bool _coverResolvedForCurrentSong;
     private DateTimeOffset _trackChangedAtUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastMediaPropsRefreshUtc = DateTimeOffset.MinValue;
+    private double _lastRawPosMs = -1;
     private PlaybackSnapshot _lastSnapshot = new();
 
     public event Action<PlaybackSnapshot>? SnapshotUpdated;
@@ -51,13 +52,14 @@ public sealed class SmtcMediaService : IDisposable
         await AcquireManagerAsync();
         await RefreshSessionBindingAsync();
 
-        // v1.6: 1500ms lightweight event-backup watchdog (events deliver instant ms-latency updates;
-        // timer only checks timeline drift or dirty flags without allocating GetSessions()/MediaProperties).
+        // v1.6.1 (Fix #10 + P0 #4): Keep singleton SessionManager & event-driven GetSessions(),
+        // while polling timeline every 300ms & checking media properties every 500ms so missed Windows
+        // SMTC MediaPropertiesChanged events never delay track switches or replays!
         _pollTimer = new System.Threading.Timer(_ =>
         {
             if (_disposed) return;
             _ = SafePollAsync();
-        }, null, 1200, 1500);
+        }, null, 500, 300);
     }
 
     private async Task AcquireManagerAsync()
@@ -127,12 +129,12 @@ public sealed class SmtcMediaService : IDisposable
                 _sessionsDirty = false;
             }
 
-            // Refresh media properties on timer ONLY if dirty or during the first 12s cover-resolve window
-            // or as a gentle 6s anti-missed-event safety check (cuts WinRT allocations by >95%).
+            // v1.6.1 (Fix #10): 500ms media-properties safety check catches missed SMTC track switches promptly
+            // (thumbnail stream is ONLY opened on track switch or while cover is still unresolved).
             bool needMediaRefresh = _mediaPropsDirty
                 || string.IsNullOrWhiteSpace(_cachedTitle)
                 || (!_coverResolvedForCurrentSong && _trackChangedAtUtc != DateTimeOffset.MinValue && (DateTimeOffset.UtcNow - _trackChangedAtUtc).TotalSeconds <= 12.0)
-                || (DateTimeOffset.UtcNow - _lastMediaPropsRefreshUtc).TotalSeconds >= 6.0;
+                || (DateTimeOffset.UtcNow - _lastMediaPropsRefreshUtc).TotalMilliseconds >= 500.0;
 
             await EmitCurrentSnapshotCoreAsync(forceEmit: false, forceCheckCover: false, queryMediaProperties: needMediaRefresh);
             _consecutiveComFailures = 0;
@@ -232,6 +234,7 @@ public sealed class SmtcMediaService : IDisposable
             if (_currentSession is null)
             {
                 _lastSongKey = string.Empty;
+                _lastRawPosMs = -1;
                 _cachedTitle = string.Empty;
                 _cachedArtist = string.Empty;
                 _cachedAlbum = string.Empty;
@@ -402,14 +405,17 @@ public sealed class SmtcMediaService : IDisposable
             bool ok = await invokeControl(target);
             if (!_disposed)
             {
-                // Immediately refresh playback status / track info after control action
+                _mediaPropsDirty = true;
+                // Immediately refresh playback status / track info after control action (skip/replay)
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(120);
+                        await Task.Delay(80);
                         if (!_disposed) await ForceRefreshAsync();
-                        await Task.Delay(280);
+                        await Task.Delay(200);
+                        if (!_disposed) await ForceRefreshAsync();
+                        await Task.Delay(320);
                         if (!_disposed) await ForceRefreshAsync();
                     }
                     catch { }
@@ -523,6 +529,7 @@ public sealed class SmtcMediaService : IDisposable
 
         string songKey = NormalizeSongKey(title, artist);
         bool isNewTrack = !string.IsNullOrEmpty(songKey) && !string.Equals(songKey, _lastSongKey, StringComparison.OrdinalIgnoreCase);
+        bool isExplicitReplayOrBackSeek = false;
 
         if (isNewTrack)
         {
@@ -531,10 +538,37 @@ public sealed class SmtcMediaService : IDisposable
             _cachedCoverHash = null;
             _coverResolvedForCurrentSong = false;
             _trackChangedAtUtc = nowUtc;
+            _lastRawPosMs = rawPosMs;
             _clock.Reset(rawPosMs / 1000.0);
         }
+        else
+        {
+            double predictedPrevLiveMs = _lastSnapshot.HasSession
+                && string.Equals(_lastSnapshot.SongKey, songKey, StringComparison.OrdinalIgnoreCase)
+                ? _lastSnapshot.PositionMs + (_lastSnapshot.IsPlaying ? Math.Max(0, nowUnixMs - _lastSnapshot.AnchorUnixMs) : 0)
+                : -1;
 
-        var (livePosMs, isDiscontinuity) = _clock.Update(rawPosMs, durationMs, lastUpdatedUtc, isPlaying, isAppleMusic);
+            bool rawDropped = _lastRawPosMs >= 0
+                && ((rawPosMs + 1500.0 < _lastRawPosMs) || (_lastRawPosMs > 3000.0 && rawPosMs <= 1500.0));
+            bool liveDroppedToStart = predictedPrevLiveMs > 3000.0
+                && rawPosMs <= 1500.0
+                && (lastUpdatedUtc == DateTimeOffset.MinValue || (nowUtc - lastUpdatedUtc).TotalSeconds <= 4.0);
+
+            if (rawDropped || liveDroppedToStart)
+            {
+                isExplicitReplayOrBackSeek = true;
+                _clock.Reset(rawPosMs / 1000.0);
+            }
+            _lastRawPosMs = rawPosMs;
+        }
+
+        var (livePosMs, clockDiscontinuity) = _clock.Update(rawPosMs, durationMs, lastUpdatedUtc, isPlaying, isAppleMusic);
+        bool isDiscontinuity = clockDiscontinuity || isExplicitReplayOrBackSeek;
+        if (isExplicitReplayOrBackSeek)
+        {
+            livePosMs = Math.Max(0, rawPosMs);
+            forceEmit = true;
+        }
 
         bool coverChanged = false;
         double secsSinceSwitch = _trackChangedAtUtc != DateTimeOffset.MinValue

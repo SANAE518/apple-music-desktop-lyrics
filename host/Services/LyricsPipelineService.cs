@@ -21,6 +21,9 @@ public sealed class LyricsPipelineService
 {
     private const int CurrentCacheVersion = 2;
     private const long UpgradeRetryWindowMs = 24L * 60 * 60 * 1000;
+    private const int MaxMemoryCacheEntries = 40;
+    private const long MaxDiskCacheBytes = 50L * 1024 * 1024;
+    private const long DiskCacheTrimTargetBytes = 45L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions CacheJsonOpts = new()
     {
@@ -32,7 +35,9 @@ public sealed class LyricsPipelineService
     private readonly AppleMusicApiService _appleApi;
     private readonly OnlineLyricsService _online;
     private readonly ConfigStore _configStore;
-    private readonly ConcurrentDictionary<string, LyricDocumentDto> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _memCacheLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, LyricDocumentDto Doc)>> _memCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, LyricDocumentDto Doc)> _memCacheLru = new();
     private readonly string _diskLyricsDir;
 
     public LyricsPipelineService(
@@ -49,15 +54,78 @@ public sealed class LyricsPipelineService
         try { Directory.CreateDirectory(_diskLyricsDir); } catch { }
     }
 
+    private bool TryGetMemoryCache(string songKey, out LyricDocumentDto doc)
+    {
+        lock (_memCacheLock)
+        {
+            if (_memCacheMap.TryGetValue(songKey, out var node))
+            {
+                _memCacheLru.Remove(node);
+                _memCacheLru.AddFirst(node);
+                doc = node.Value.Doc;
+                return true;
+            }
+        }
+        doc = null!;
+        return false;
+    }
+
+    private void SetMemoryCache(string songKey, LyricDocumentDto doc)
+    {
+        if (string.IsNullOrWhiteSpace(songKey)) return;
+        lock (_memCacheLock)
+        {
+            if (_memCacheMap.TryGetValue(songKey, out var existing))
+            {
+                _memCacheLru.Remove(existing);
+                existing.Value = (songKey, doc);
+                _memCacheLru.AddFirst(existing);
+                return;
+            }
+
+            var node = new LinkedListNode<(string Key, LyricDocumentDto Doc)>((songKey, doc));
+            _memCacheLru.AddFirst(node);
+            _memCacheMap[songKey] = node;
+
+            while (_memCacheMap.Count > MaxMemoryCacheEntries && _memCacheLru.Last is not null)
+            {
+                var tail = _memCacheLru.Last;
+                _memCacheLru.RemoveLast();
+                _memCacheMap.Remove(tail.Value.Key);
+            }
+        }
+    }
+
+    private void RemoveMemoryCache(string songKey)
+    {
+        lock (_memCacheLock)
+        {
+            if (_memCacheMap.TryGetValue(songKey, out var node))
+            {
+                _memCacheLru.Remove(node);
+                _memCacheMap.Remove(songKey);
+            }
+        }
+    }
+
+    private void ClearMemoryCache()
+    {
+        lock (_memCacheLock)
+        {
+            _memCacheMap.Clear();
+            _memCacheLru.Clear();
+        }
+    }
+
     public void InvalidateCache(string? songKey = null)
     {
         if (string.IsNullOrWhiteSpace(songKey))
         {
-            _memoryCache.Clear();
+            ClearMemoryCache();
         }
         else
         {
-            _memoryCache.TryRemove(songKey, out _);
+            RemoveMemoryCache(songKey);
             try
             {
                 var p = GetDiskCacheFilePath(songKey);
@@ -97,7 +165,7 @@ public sealed class LyricsPipelineService
 
     public void ClearAllCaches(bool resetTrackRecords)
     {
-        _memoryCache.Clear();
+        ClearMemoryCache();
         _cache.ClearAppCache();
         try
         {
@@ -135,7 +203,7 @@ public sealed class LyricsPipelineService
             };
         }
 
-        if (!forceRefresh && _memoryCache.TryGetValue(playback.SongKey, out var cached))
+        if (!forceRefresh && TryGetMemoryCache(playback.SongKey, out var cached))
         {
             cached.IsFinal = true;
             return cached;
@@ -165,7 +233,7 @@ public sealed class LyricsPipelineService
                     diskHit.CacheVersion = CurrentCacheVersion;
                     diskHit.IsFinal = true;
                     diskHit.StatusMessage = BuildStatusBadge(diskHit);
-                    _memoryCache[playback.SongKey] = diskHit;
+                    SetMemoryCache(playback.SongKey, diskHit);
                     SaveToDiskLyricsCache(playback.SongKey, diskHit);
                     return diskHit;
                 }
@@ -175,7 +243,7 @@ public sealed class LyricsPipelineService
                     overrideDoc.CacheVersion = CurrentCacheVersion;
                     overrideDoc.IsFinal = true;
                     overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
-                    _memoryCache[playback.SongKey] = overrideDoc;
+                    SetMemoryCache(playback.SongKey, overrideDoc);
                     SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
                     return overrideDoc;
                 }
@@ -195,7 +263,7 @@ public sealed class LyricsPipelineService
                     overrideDoc.CacheVersion = CurrentCacheVersion;
                     overrideDoc.IsFinal = true;
                     overrideDoc.StatusMessage = BuildStatusBadge(overrideDoc);
-                    _memoryCache[playback.SongKey] = overrideDoc;
+                    SetMemoryCache(playback.SongKey, overrideDoc);
                     SaveToDiskLyricsCache(playback.SongKey, overrideDoc);
                     return overrideDoc;
                 }
@@ -225,7 +293,7 @@ public sealed class LyricsPipelineService
                 }
                 diskHit.IsFinal = true;
                 diskHit.StatusMessage = BuildStatusBadge(diskHit);
-                _memoryCache[playback.SongKey] = diskHit;
+                SetMemoryCache(playback.SongKey, diskHit);
                 return diskHit;
             }
 
@@ -267,7 +335,7 @@ public sealed class LyricsPipelineService
                 offlineBest.CacheVersion = CurrentCacheVersion;
                 offlineBest.IsFinal = true;
                 offlineBest.StatusMessage = BuildStatusBadge(offlineBest);
-                _memoryCache[playback.SongKey] = offlineBest;
+                SetMemoryCache(playback.SongKey, offlineBest);
                 SaveToDiskLyricsCache(playback.SongKey, offlineBest);
                 return offlineBest;
             }
@@ -298,7 +366,15 @@ public sealed class LyricsPipelineService
             ? _online.FetchAmllTtmlAsync("am-lyrics", instantCatalogId, playback.SongKey, ct)
             : Task.FromResult<LyricDocumentDto?>(null);
 
-        string prefSrc = _configStore.Current.DefaultLyricsSource ?? "apple-api";
+        string prefSrc = _configStore.Current.DefaultLyricsSource ?? "amll-db";
+        var enabledCustomSources = (_configStore.Current.CustomLyricsSources ?? new List<CustomLyricsSourceConfig>())
+            .Where(s => s is { Enabled: true } && !string.IsNullOrWhiteSpace(s.Id) && !string.IsNullOrWhiteSpace(s.UrlTemplate))
+            .OrderBy(s => s.Priority)
+            .ToList();
+        var customTasks = enabledCustomSources
+            .Select(s => (Source: s, Task: _online.FetchCustomSourceAsync(s, playback, instantCatalogId, ct)))
+            .ToList();
+
         var ncmSearchTask = _online.SearchNetEaseAsync(query, playback.DurationMs, ct);
         var qqSearchTask = _online.SearchQQMusicAsync(query, playback.DurationMs, ct);
         var lrcLibTask = (primaryDoc is null || string.Equals(prefSrc, "lrclib", StringComparison.OrdinalIgnoreCase))
@@ -472,6 +548,52 @@ public sealed class LyricsPipelineService
             }
         }
 
+        // ==================== STEP 4: User Custom Lyrics Sources (v1.6.1 Req #2) ====================
+        if (customTasks.Count > 0)
+        {
+            // Retry any custom source that needed {catalogId} once resolvedCatalogId is known
+            for (int i = 0; i < customTasks.Count; i++)
+            {
+                var (src, task) = customTasks[i];
+                if (string.IsNullOrWhiteSpace(instantCatalogId)
+                    && !string.IsNullOrWhiteSpace(resolvedCatalogId)
+                    && src.UrlTemplate.Contains("{catalogId}", StringComparison.OrdinalIgnoreCase))
+                {
+                    customTasks[i] = (src, _online.FetchCustomSourceAsync(src, playback, resolvedCatalogId, ct));
+                }
+            }
+
+            try
+            {
+                var allCustom = Task.WhenAll(customTasks.Select(x => x.Task));
+                await Task.WhenAny(allCustom, Task.Delay(2500, ct));
+            }
+            catch { }
+
+            foreach (var (src, task) in customTasks)
+            {
+                if (!task.IsCompletedSuccessfully) continue;
+                var cDoc = task.Result;
+                if (cDoc is not { Lines.Count: > 0 }) continue;
+
+                FinalizeDoc(cDoc);
+                if (primaryDoc is not null) FinalizeDoc(primaryDoc);
+
+                if (primaryDoc is null || primaryDoc.Lines.Count == 0)
+                {
+                    primaryDoc = cDoc;
+                }
+                else if (ScoreDocQuality(cDoc) > ScoreDocQuality(primaryDoc))
+                {
+                    primaryDoc = UpgradePrimaryPreservingAux(cDoc, primaryDoc);
+                }
+                else if ((!primaryDoc.HasTranslation && cDoc.HasTranslation) || (!primaryDoc.HasRomaji && cDoc.HasRomaji))
+                {
+                    MergeDocAuxOntoPrimary(primaryDoc, cDoc, src.Id);
+                }
+            }
+        }
+
         // Never downgrade below an existing higher-quality cached document (e.g. during transient network hiccup)
         if (preservedFallbackDoc is { Lines.Count: > 0 })
         {
@@ -505,7 +627,7 @@ public sealed class LyricsPipelineService
         primaryDoc.IsFinal = true;
         primaryDoc.LastUpgradeAttemptUnixMs = nowUnixMs;
         primaryDoc.StatusMessage = BuildStatusBadge(primaryDoc);
-        _memoryCache[playback.SongKey] = primaryDoc;
+        SetMemoryCache(playback.SongKey, primaryDoc);
         SaveToDiskLyricsCache(playback.SongKey, primaryDoc);
         return primaryDoc;
     }
@@ -530,7 +652,7 @@ public sealed class LyricsPipelineService
         upgraded.IsFinal = true;
         upgraded.LastUpgradeAttemptUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         upgraded.StatusMessage = BuildStatusBadge(upgraded);
-        _memoryCache[playback.SongKey] = upgraded;
+        SetMemoryCache(playback.SongKey, upgraded);
         SaveToDiskLyricsCache(playback.SongKey, upgraded);
         return upgraded;
     }
@@ -639,7 +761,7 @@ public sealed class LyricsPipelineService
 
         if (!string.IsNullOrWhiteSpace(currentPlayback.SongKey))
         {
-            _memoryCache[currentPlayback.SongKey] = result;
+            SetMemoryCache(currentPlayback.SongKey, result);
             SaveToDiskLyricsCache(currentPlayback.SongKey, result);
         }
 
@@ -675,7 +797,7 @@ public sealed class LyricsPipelineService
         LyricSearchCandidate? lrcLibCandidate,
         string songKey)
     {
-        string pref = _configStore.Current.DefaultLyricsSource ?? "apple-api";
+        string pref = _configStore.Current.DefaultLyricsSource ?? "amll-db";
         var lrcDoc = lrcLibCandidate?.ExtraPayload is not null
             ? _online.ParseLrcLibPayload(lrcLibCandidate.ExtraPayload, songKey)
             : null;
@@ -728,14 +850,16 @@ public sealed class LyricsPipelineService
     private int ScoreDocQuality(LyricDocumentDto? doc)
     {
         if (doc is null || doc.Lines.Count == 0) return 0;
+        // v1.6.1 Default priority order: AMLL 逐字 -> Apple 官方 -> 网易云 / QQ / LRCLIB -> 自定义源
         int score = doc.PrimarySource switch
         {
-            "apple-api" => 44,
-            "amll-db" => 38,
+            "amll-db" => 48,
+            "apple-api" => 42,
             "apple-cache" => 30,
             "netease" => 20,
             "qq" => 18,
-            "lrclib" => 10,
+            "lrclib" => 12,
+            _ when doc.PrimarySource.StartsWith("custom-", StringComparison.OrdinalIgnoreCase) => 16,
             _ => 5
         };
         if (doc.HasWordTiming) score += 100;
@@ -743,11 +867,17 @@ public sealed class LyricsPipelineService
         if (doc.HasTranslation) score += 20;
         if (doc.Lines.Any(l => l.IsBG)) score += 10;
 
-        string pref = _configStore.Current.DefaultLyricsSource ?? "apple-api";
-        if (string.Equals(pref, "apple-api", StringComparison.OrdinalIgnoreCase))
+        string pref = _configStore.Current.DefaultLyricsSource ?? "amll-db";
+        if (string.Equals(pref, "amll-db", StringComparison.OrdinalIgnoreCase))
         {
-            // When default is Apple Music official: strictly favor Apple official word-by-word TTML
-            if (doc.PrimarySource == "apple-api" && doc.HasWordTiming) score += 40;
+            // Default: AMLL word-by-word strictly first when hit, seamlessly cascading to Apple Official when missed
+            if (doc.PrimarySource == "amll-db")
+                score += doc.HasWordTiming ? 55 : 25;
+        }
+        else if (string.Equals(pref, "apple-api", StringComparison.OrdinalIgnoreCase))
+        {
+            if (doc.PrimarySource == "apple-api")
+                score += doc.HasWordTiming ? 55 : 25;
         }
         else if (string.Equals(doc.PrimarySource, pref, StringComparison.OrdinalIgnoreCase))
         {
@@ -777,7 +907,10 @@ public sealed class LyricsPipelineService
             if (!File.Exists(path)) return null;
             var doc = JsonSerializer.Deserialize<LyricDocumentDto>(File.ReadAllText(path), CacheJsonOpts);
             if (doc is { Lines.Count: > 0 } && string.Equals(doc.SongKey, songKey, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { }
                 return doc;
+            }
         }
         catch { }
         return null;
@@ -793,22 +926,70 @@ public sealed class LyricsPipelineService
             var tmp = path + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(doc, CacheJsonOpts));
             File.Move(tmp, path, overwrite: true);
+            EnforceDiskCacheLruLimit();
         }
         catch { }
     }
 
-    private static string BuildStatusBadge(LyricDocumentDto doc)
+    private void EnforceDiskCacheLruLimit()
     {
-        string primaryName = doc.PrimarySource switch
+        try
         {
-            "apple-api" => "Apple 官方",
-            "apple-cache" => "Apple 缓存",
-            "amll-db" => "AMLL TTML",
-            "netease" => "网易云",
-            "qq" => "QQ音乐",
-            "lrclib" => "LRCLIB",
-            _ => "无歌词"
-        };
+            if (!Directory.Exists(_diskLyricsDir)) return;
+            var files = Directory.EnumerateFiles(_diskLyricsDir, "*.json")
+                .Select(p =>
+                {
+                    try
+                    {
+                        var fi = new FileInfo(p);
+                        return (Path: p, Size: fi.Length, ModifiedUtc: fi.LastWriteTimeUtc);
+                    }
+                    catch
+                    {
+                        return (Path: p, Size: 0L, ModifiedUtc: DateTime.MaxValue);
+                    }
+                })
+                .ToList();
+
+            long total = files.Sum(f => f.Size);
+            if (total <= MaxDiskCacheBytes) return;
+
+            foreach (var f in files.OrderBy(f => f.ModifiedUtc))
+            {
+                if (total <= DiskCacheTrimTargetBytes) break;
+                try
+                {
+                    File.Delete(f.Path);
+                    total -= f.Size;
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    private string ResolveSourceDisplayName(string sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId)) return "无歌词";
+        switch (sourceId)
+        {
+            case "apple-api": return "Apple 官方";
+            case "apple-cache": return "Apple 缓存";
+            case "amll-db": return "AMLL TTML";
+            case "netease": return "网易云";
+            case "qq": return "QQ音乐";
+            case "lrclib": return "LRCLIB";
+        }
+        var custom = _configStore.Current.CustomLyricsSources?
+            .FirstOrDefault(s => string.Equals(s.Id, sourceId, StringComparison.OrdinalIgnoreCase));
+        if (custom is not null && !string.IsNullOrWhiteSpace(custom.Name))
+            return custom.Name.Trim();
+        return sourceId.StartsWith("custom-", StringComparison.OrdinalIgnoreCase) ? "自定义源" : "无歌词";
+    }
+
+    private string BuildStatusBadge(LyricDocumentDto doc)
+    {
+        string primaryName = ResolveSourceDisplayName(doc.PrimarySource);
 
         var parts = new List<string> { primaryName };
         if (doc.HasWordTiming) parts.Add("逐字");

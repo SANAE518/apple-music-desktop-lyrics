@@ -14,6 +14,7 @@ public static class Win32Interop
     public const int WS_EX_TOOLWINDOW = 0x00000080;
     public const int WS_EX_TOPMOST = 0x00000008;
     public const int WS_EX_NOACTIVATE = 0x08000000;
+    public const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
 
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
@@ -176,7 +177,8 @@ public static class Win32Interop
         ACCENT_ENABLE_TRANSPARENTGRADIENT = 2,
         ACCENT_ENABLE_BLURBEHIND = 3,
         ACCENT_ENABLE_ACRYLICBLURBEHIND = 4,
-        ACCENT_INVALID_STATE = 5
+        ACCENT_ENABLE_HOSTBACKDROP = 5,
+        ACCENT_INVALID_STATE = 6
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -271,6 +273,51 @@ public static class Win32Interop
 
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    private const int ProcessPowerThrottling = 4;
+    private const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+    private const uint PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessInformation(
+        IntPtr hProcess,
+        int processInformationClass,
+        ref PROCESS_POWER_THROTTLING_STATE processInformation,
+        int processInformationSize);
+
+    /// <summary>
+    /// v1.6.1 (Fix #8): Disables Windows 11 EcoQoS process power throttling when 120Hz mode is active
+    /// so the unfocused / click-through lyrics overlay never gets pushed onto throttled 60Hz cadence.
+    /// </summary>
+    public static void SetHighRefreshPowerPolicy(bool enable120Hz)
+    {
+        try
+        {
+            var state = new PROCESS_POWER_THROTTLING_STATE
+            {
+                Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask = enable120Hz ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u,
+                StateMask = 0u
+            };
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                ref state,
+                Marshal.SizeOf<PROCESS_POWER_THROTTLING_STATE>());
+        }
+        catch { }
+    }
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS pMarInset);
@@ -395,6 +442,27 @@ public static class Win32Interop
         catch { }
     }
 
+    /// <summary>
+    /// v1.6.1 (Fix #1): Folds the user picker's brightness (HSV Value) and alpha into a target RGB hex
+    /// (such as Windows System Accent color) so vivid neon system accents never wash out blur/acrylic
+    /// into a blinding bright-blue veil.
+    /// </summary>
+    public static string ApplyBrightnessAndAlpha(string accentHex, string referenceArgbHex, bool forceOpaque = false)
+    {
+        var (refA, refR, refG, refB) = ParseArgbHex(referenceArgbHex);
+        var (_, accR, accG, accB) = ParseArgbHex(accentHex);
+
+        double refV = Math.Max(refR, Math.Max(refG, refB)) / 255.0;
+        double accMax = Math.Max(accR, Math.Max(accG, accB)) / 255.0;
+        double scale = accMax > 0.001 ? Math.Clamp(refV / accMax, 0.04, 1.0) : 0.15;
+
+        byte outR = (byte)Math.Clamp((int)Math.Round(accR * scale), 0, 255);
+        byte outG = (byte)Math.Clamp((int)Math.Round(accG * scale), 0, 255);
+        byte outB = (byte)Math.Clamp((int)Math.Round(accB * scale), 0, 255);
+        byte outA = forceOpaque ? (byte)0xFF : refA;
+        return $"#{outA:X2}{outR:X2}{outG:X2}{outB:X2}";
+    }
+
     public static void ClearBackdropCache(IntPtr hwnd)
     {
         if (hwnd != IntPtr.Zero)
@@ -402,13 +470,55 @@ public static class Win32Interop
     }
 
     /// <summary>
-    /// v1.6 Backdrop Engine (P0 #1 + P0 #2):
+    /// Initializes DWM frame attributes ONCE for a Windows.UI.Composition HostBackdrop window:
+    ///   - Strictly enforces 90° square corners (DWMWCP_DONOTROUND) & zero DWM border.
+    ///   - Activates ACCENT_ENABLE_HOSTBACKDROP (5) + DwmExtendFrameIntoClientArea(-1) so
+    ///     Compositor.CreateHostBackdropBrush() samples live desktop pixels behind the window
+    ///     while never needing runtime DWM mode tearing/flushing on slider drags or mode switches.
+    /// </summary>
+    public static void InitializeCompositionHostFrame(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            int noRound = DWMWCP_DONOTROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref noRound, sizeof(int));
+
+            uint noBorder = DWMWA_COLOR_NONE;
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
+
+            int dark = 1;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+            int backdropNone = DWMSBT_NONE;
+            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
+
+            SetAccentPolicy(hwnd, new AccentPolicy
+            {
+                AccentState = AccentState.ACCENT_ENABLE_HOSTBACKDROP,
+                AccentFlags = 0,
+                GradientColor = 0,
+                AnimationId = 0
+            });
+
+            var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// v1.6.1 Backdrop Engine (Fix #1 + P0 #1 + P0 #2):
     ///   - Strictly enforces 90° square corners (DWMWCP_DONOTROUND) & zero DWM border across all 5 states.
-    ///   - P0 #1: When style == "blur" and blurStrengthPercent == 0 (0% clear mode), explicitly UNLOADS
-    ///     system-level DWM blur (ACCENT_DISABLED + DWMSBT_NONE) so bright webpages behind never turn into
-    ///     a milky blue-grey veil! Re-attaches DWM blur strictly when blurStrengthPercent > 0.
-    ///   - P0 #2: Caches last DWM (AccentState, Flags, Abgr) per HWND to skip redundant Win32 calls,
-    ///     avoids clear-then-reapply stutter on slider drags, and eliminates blocking DwmFlush() on live preview.
+    ///   - Fix #1 (Normal / Clear / Blur 0% transparency chain): ALWAYS re-asserts
+    ///     DwmExtendFrameIntoClientArea(hwnd, {-1,-1,-1,-1}) AFTER DWMSBT_NONE & ACCENT_DISABLED so
+    ///     Windows 11 DWM never drops per-pixel alpha transparency back to opaque solid black (#000000)!
+    ///   - Fix #1 (Blur >0% color fidelity): Strictly uses the brightness/opacity-folded tint color with
+    ///     bounded translucent alpha (never inflates alpha by +135 into a milky bright-blue wall).
+    ///   - P0 #2: Caches last DWM state per HWND to skip redundant Win32 calls during smooth slider drag.
     /// </summary>
     public static void ApplyBackdrop(
         IntPtr hwnd,
@@ -433,18 +543,19 @@ public static class Win32Interop
             {
                 if (strength <= 0)
                 {
-                    // P0 #1: 0% clear mode MUST completely unload DWM blur (ACCENT_DISABLED + DWMSBT_NONE)
+                    // 0% clear mode: completely unload DWM blur (ACCENT_DISABLED + DWMSBT_NONE),
+                    // keeping extended glass frame active so transparent WebView2 + CSS rgba cleanly shows wallpaper!
                     targetState = AccentState.ACCENT_DISABLED;
                     targetFlags = 0;
                     targetAbgr = 0;
                 }
                 else if (isWin11)
                 {
-                    double baseAlpha = Math.Max(2.0, a * 0.55);
-                    double strengthFactor = strength <= 50
-                        ? 0.08 + (strength / 50.0) * 0.92
-                        : 1.0 + ((strength - 50) / 50.0) * (135.0 / baseAlpha);
-                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(baseAlpha * strengthFactor), 1, 235);
+                    // Keep alpha proportional to the user's chosen opacity (never blow up 16% into 65% opaque fog!)
+                    double s = strength / 100.0;
+                    double scaled = Math.Max(1.0, a) * (0.20 + 0.95 * s);
+                    int cap = Math.Clamp((int)Math.Round(a * 1.25) + 18, 24, 155);
+                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(scaled), 1, cap);
                     targetState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND;
                     targetFlags = 0;
                     targetAbgr = ToAbgr(blurAlpha, r, g, b);
@@ -452,7 +563,7 @@ public static class Win32Interop
                 else
                 {
                     double s = strength / 100.0;
-                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(Math.Max(1.0, (double)a) * (0.25 + s * 0.9)), 1, 235);
+                    byte blurAlpha = (byte)Math.Clamp((int)Math.Round(Math.Max(1.0, (double)a) * (0.20 + s * 0.95)), 1, 155);
                     targetState = AccentState.ACCENT_ENABLE_BLURBEHIND;
                     targetFlags = 0;
                     targetAbgr = ToAbgr(blurAlpha, r, g, b);
@@ -460,7 +571,7 @@ public static class Win32Interop
             }
             else if (style == "acrylic")
             {
-                byte acrylicAlpha = Math.Max((byte)18, a);
+                byte acrylicAlpha = Math.Max((byte)14, a);
                 targetState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND;
                 targetFlags = 2;
                 targetAbgr = ToAbgr(acrylicAlpha, r, g, b);
@@ -490,21 +601,16 @@ public static class Win32Interop
 
                 int dark = 1;
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-
-                int backdropNone = DWMSBT_NONE;
-                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
-
-                var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-                DwmExtendFrameIntoClientArea(hwnd, ref margins);
             }
-            else if (targetState == AccentState.ACCENT_DISABLED && prev.State != AccentState.ACCENT_DISABLED)
+
+            if (stateTransition)
             {
-                // Explicitly flush Win11 system backdrop attribute to DWMSBT_NONE when unloading blur/acrylic
+                // Always reset Win11 system backdrop attribute to DWMSBT_NONE before updating accent
                 int backdropNone = DWMSBT_NONE;
                 DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
             }
 
-            // Only emit intermediate ACCENT_DISABLED when switching between two DIFFERENT active accent modes
+            // Emit intermediate ACCENT_DISABLED only when switching between two DIFFERENT active accent modes
             if (hasPrev
                 && prev.State != AccentState.ACCENT_DISABLED
                 && targetState != AccentState.ACCENT_DISABLED
@@ -527,14 +633,23 @@ public static class Win32Interop
                 AnimationId = 0
             });
 
+            // CRITICAL (v1.6.1 Fix #1): Always re-assert DwmExtendFrameIntoClientArea(-1) AFTER
+            // DWMSBT_NONE & SetAccentPolicy on every state transition so Windows 11 DWM keeps
+            // per-pixel alpha composition alive for Normal, Clear, and Blur 0% modes!
+            if (stateTransition || targetState == AccentState.ACCENT_DISABLED)
+            {
+                var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                DwmExtendFrameIntoClientArea(hwnd, ref margins);
+            }
+
             DwmCache[hwnd] = new DwmAppliedState(true, targetState, targetFlags, targetAbgr);
 
-            // Only force frame/window redraw when the underlying DWM mode transitions (not during smooth alpha drag)
             if (stateTransition)
             {
                 SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+                DwmFlush();
             }
         }
         catch { }

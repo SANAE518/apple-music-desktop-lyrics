@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Builds the standalone Windows x64 single-file AppleMusicLyrics.exe (v1.3.0) with embedded
+  Builds the standalone Windows x64 single-file AppleMusicLyrics.exe (v1.6.1) with embedded
   frontend assets, multi-resolution icon, PE metadata, Authenticode signature, and SHA256SUMS.txt.
   Does NOT use UPX or any third-party executable packers (prevents Defender heuristic false positives).
 #>
@@ -81,12 +81,12 @@ Copy-Item -Path $exePath -Destination $rootExePath -Force
 # Generate GitHub Releases latest.json manifest for auto-update loop
 $csprojXml = [xml](Get-Content (Join-Path $hostDir 'AppleMusicLyrics.csproj'))
 $appVer = ($csprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
-if (-not $appVer) { $appVer = '1.6.0' }
+if (-not $appVer) { $appVer = '1.6.1' }
 $finalHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $downloadUrl = "https://github.com/SANAE518/apple-music-desktop-lyrics/releases/download/v$appVer/AppleMusicLyrics.exe"
 $manifestObj = [ordered]@{
     version      = $appVer
-    notes        = "1.6 更新 (v$appVer)：模糊 0% 清透卸载、背景切换与滑块防卡顿、无穿透运行异常弹窗、WinRT 终结器闪退根治、任务栏自动隐藏自适应、全模式 50% 调宽、置顶层级修复与更新内容查看"
+    notes        = "1.6.1 更新 (v$appVer)：新增自定义歌词来源（AMLL 逐字默认首选）、对齐方式新增「镜像」、顶栏新增「重置窗口和文本位置大小」、新增详细更新内容本地查看入口与关于页作者头像语音彩蛋，优化了部分显示效果，修复了部分bug"
     pub_date     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     url          = $downloadUrl
     sha256       = $finalHash

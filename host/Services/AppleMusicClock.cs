@@ -89,9 +89,12 @@ public sealed class AppleMusicClock
             ? (nowUtc - lastUpdatedUtc).TotalSeconds
             : double.MaxValue;
 
+        bool isBackwardReplay = _lastRawPosSec >= 0
+            && ((rawSec + 1.5 < _lastRawPosSec) || (_lastRawPosSec > 3.0 && rawSec <= 1.5));
+
         bool isDiscontinuity = false;
 
-        if (isFreshPublish && publishAgeSec >= -0.25 && publishAgeSec <= MaxPublishAgeSec)
+        if (isFreshPublish && publishAgeSec >= -0.25 && publishAgeSec <= (isBackwardReplay ? 4.5 : MaxPublishAgeSec))
         {
             _lastPublishUtc = lastUpdatedUtc;
             _lastRawPosSec = rawSec;
@@ -106,7 +109,7 @@ public sealed class AppleMusicClock
             {
                 double currentEstAtPub = publishMono + _estimatedOffsetSec;
                 double expectedCenter = rawSec + 0.5 + AppleMusicPipelineLeadSec;
-                if (Math.Abs(expectedCenter - currentEstAtPub) > DiscontinuitySec)
+                if (isBackwardReplay || Math.Abs(expectedCenter - currentEstAtPub) > DiscontinuitySec)
                 {
                     _bounds.Clear();
                     isDiscontinuity = true;

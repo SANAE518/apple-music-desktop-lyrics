@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { LayoutReason, LyricPlayer, type LyricLine } from '@applemusic-like-lyrics/core';
 import '@applemusic-like-lyrics/core/style.css';
 import {
@@ -8,6 +8,20 @@ import {
   type PlaybackSnapshot,
 } from '../types';
 import { SmoothLyricsView } from './SmoothLyricsView';
+
+function measureVisualTextLeft(el: HTMLElement): number {
+  try {
+    if (el.childNodes.length > 0 && (el.textContent || '').trim().length > 0) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const rect = range.getBoundingClientRect();
+      if (rect.width > 0) return rect.left;
+    }
+  } catch {
+    // Fallback to element box
+  }
+  return el.getBoundingClientRect().left;
+}
 
 interface LyricsStageProps {
   config: AppConfig;
@@ -500,8 +514,74 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({
   revealCounter = 0,
 }) => {
   const isFluid = config.animationMode !== 'smooth';
-  const effectiveAlign = resolveEffectiveAlign(config);
-  const alignMode = config.textAlign === 'auto' ? 'auto' : 'fixed';
+  const targetEffectiveAlign = resolveEffectiveAlign(config);
+  const targetAlignMode: 'auto' | 'fixed' =
+    config.textAlign === 'auto' || config.textAlign === 'mirror' ? 'auto' : 'fixed';
+
+  // v1.6.1 (Req #4 & #6): Synchronized 540ms FLIP horizontal slide animation whenever
+  // left/right dock switches or alignment/mirror flips (zero abrupt teleportation!)
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [appliedAlign, setAppliedAlign] = useState<{
+    effectiveAlign: 'left' | 'center' | 'right';
+    alignMode: 'auto' | 'fixed';
+  }>({ effectiveAlign: targetEffectiveAlign, alignMode: targetAlignMode });
+  const pendingFlipRef = useRef<Map<HTMLElement, number> | null>(null);
+
+  useLayoutEffect(() => {
+    if (
+      appliedAlign.effectiveAlign === targetEffectiveAlign &&
+      appliedAlign.alignMode === targetAlignMode
+    ) {
+      return;
+    }
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      const vp = stageEl.getBoundingClientRect();
+      const targets = stageEl.querySelectorAll<HTMLElement>(
+        '.FmKaba_lyricMainLine, [data-amll-role="translation"], [data-amll-role="romanization"], .smooth-original, .smooth-romaji, .smooth-trans'
+      );
+      const before = new Map<HTMLElement, number>();
+      targets.forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom >= vp.top - 120 && r.top <= vp.bottom + 120) {
+          before.set(el, measureVisualTextLeft(el));
+        }
+      });
+      pendingFlipRef.current = before;
+    }
+    setAppliedAlign({ effectiveAlign: targetEffectiveAlign, alignMode: targetAlignMode });
+  }, [targetEffectiveAlign, targetAlignMode, appliedAlign.effectiveAlign, appliedAlign.alignMode]);
+
+  useLayoutEffect(() => {
+    const before = pendingFlipRef.current;
+    if (!before || before.size === 0) return;
+    pendingFlipRef.current = null;
+
+    before.forEach((prevLeft, el) => {
+      if (!el.isConnected) return;
+      const nextLeft = measureVisualTextLeft(el);
+      const dx = prevLeft - nextLeft;
+      if (Number.isFinite(dx) && Math.abs(dx) >= 2 && Math.abs(dx) < 1600) {
+        try {
+          el.animate(
+            [
+              { transform: `translate3d(${dx.toFixed(1)}px, 0, 0)` },
+              { transform: 'translate3d(0, 0, 0)' },
+            ],
+            {
+              duration: 540,
+              easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+            }
+          );
+        } catch {
+          // Ignore environments without Web Animations API
+        }
+      }
+    });
+  }, [appliedAlign.effectiveAlign, appliedAlign.alignMode]);
+
+  const effectiveAlign = appliedAlign.effectiveAlign;
+  const alignMode = appliedAlign.alignMode;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<LyricPlayer | null>(null);
   const enableBlurRef = useRef<boolean>(config.enableBlurDepth);
@@ -671,10 +751,11 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({
       const elapsedSinceRender = Math.max(0, nowPerf - lastFrameTime);
       const clk = clockRef.current;
 
-      // Frame pacing for 60Hz (power-saving cap on 120Hz+ panels) vs 120Hz (high-refresh-rate mode)
+      // v1.6.1 (Fix #8): 120Hz runs at pure native rAF (minIntervalMs = 0) with zero software frame drops;
+      // 60Hz caps cadence cleanly at 15.8ms for power savings.
       const targetFps = frameRateModeRef.current === 120 ? 120 : 60;
-      const minIntervalMs = targetFps === 120 ? 7.6 : 15.8;
-      if (!clk.pendingSeek && elapsedSinceRender < minIntervalMs) {
+      const minIntervalMs = targetFps === 120 ? 0 : 15.8;
+      if (!clk.pendingSeek && minIntervalMs > 0 && elapsedSinceRender < minIntervalMs) {
         rafId = requestAnimationFrame(tick);
         return;
       }
@@ -768,8 +849,12 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({
       : Math.max(0, playback.positionMs);
 
     const isTrackSwitch = playback.songKey !== clk.songKey;
+    const isBackwardReplay =
+      !isTrackSwitch &&
+      (liveIncoming + 1400 < clk.displayPosMs || (clk.displayPosMs > 3000 && liveIncoming <= 1500));
     const jumpMs = Math.abs(liveIncoming - clk.displayPosMs);
-    const isGenuineSeek = isTrackSwitch || !!playback.isSeek || jumpMs > 1400 || clk.lastPushedMs < 0;
+    const isGenuineSeek =
+      isTrackSwitch || isBackwardReplay || !!playback.isSeek || jumpMs > 1400 || clk.lastPushedMs < 0;
 
     clk.songKey = playback.songKey;
     clk.targetP0Ms = liveIncoming;
@@ -779,16 +864,29 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({
 
     if (isGenuineSeek) {
       clk.displayPosMs = liveIncoming;
+      clk.lastPushedMs = -1;
       clk.pendingSeek = true;
     } else if (!playback.isPlaying) {
       clk.displayPosMs = liveIncoming;
     }
 
     if (player) {
+      if (isGenuineSeek) {
+        const immediateMs = Math.max(0, Math.round(liveIncoming + clk.offsetMs));
+        try {
+          player.setCurrentTime(immediateMs, true);
+          clk.lastPushedMs = immediateMs;
+          clk.pendingSeek = false;
+          player.update(0);
+          driveAllGroups(player, immediateMs);
+        } catch {
+          // Ignore transient seek update failure
+        }
+      }
       if (playback.isPlaying) player.resume();
       else player.pause();
     }
-  }, [playback, isFluid]);
+  }, [playback, isFluid, driveAllGroups]);
 
   useEffect(() => {
     const songKey = playback?.songKey || '';
@@ -945,6 +1043,7 @@ export const LyricsStage: React.FC<LyricsStageProps> = ({
 
   return (
     <div
+      ref={stageRef}
       className={`lyrics-stage align-${effectiveAlign} align-mode-${alignMode} backdrop-${config.backdropStyle} anim-${config.animationMode} ${
         config.enableBlurDepth ? 'dof-enabled' : 'dof-disabled'
       } ${isBrowsing ? 'is-browsing' : ''}`}

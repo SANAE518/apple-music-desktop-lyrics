@@ -41,7 +41,7 @@ const NAV_TABS: {
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
 
 const DEFAULT_META: AppMetaInfo = {
-  version: '1.6.0',
+  version: '1.6.1',
   repoUrl: 'https://github.com/SANAE518/apple-music-desktop-lyrics',
   logsDir: '',
   changelogMarkdown: '',
@@ -49,9 +49,9 @@ const DEFAULT_META: AppMetaInfo = {
 
 const DEFAULT_UPDATE_STATE: UpdateStateInfo = {
   status: 'idle',
-  currentVersion: '1.6.0',
+  currentVersion: '1.6.1',
   progressPercent: 0,
-  message: '当前版本 v1.6.0',
+  message: '当前版本 v1.6.1',
 };
 
 const DEFAULT_WINDOW_METRICS: WindowMetricsInfo = {

@@ -40,6 +40,7 @@ export const App: React.FC = () => {
 
   const activeSearchReqRef = useRef('');
   const lastSongKeyRef = useRef('');
+  const lastAcceptedReqIdRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const readySignaledRef = useRef(false);
 
@@ -99,24 +100,51 @@ export const App: React.FC = () => {
           setConfig(msg.payload);
           break;
         case 'playback':
-          // Section 2.2.1: Immediately invalidate & clear stale search results on track change or close!
+          // v1.6.1 (Fix #10): Immediately clear previous track lyrics & stale search results on frame 0
           if (!msg.payload?.hasSession) {
             lastSongKeyRef.current = '';
+            lastAcceptedReqIdRef.current = 0;
             activeSearchReqRef.current = '';
             setSearchCandidates([]);
             setSearching(false);
             setRawLyrics(null);
-          } else if (msg.payload?.songKey && msg.payload.songKey !== lastSongKeyRef.current) {
+            setLyrics(null);
+          } else if (
+            msg.payload?.songKey &&
+            msg.payload.songKey.toLowerCase() !== lastSongKeyRef.current.toLowerCase()
+          ) {
             lastSongKeyRef.current = msg.payload.songKey;
             activeSearchReqRef.current = '';
             setSearchCandidates([]);
             setSearching(false);
+            setRawLyrics(null);
+            setLyrics(null);
           }
           setPlayback(msg.payload);
           break;
-        case 'lyrics':
-          setRawLyrics(msg.payload || null);
+        case 'lyrics': {
+          const doc = msg.payload || null;
+          if (!doc) {
+            setRawLyrics(null);
+            break;
+          }
+          // Strictly discard stale cross-track or out-of-order async lyrics responses
+          if (
+            lastSongKeyRef.current &&
+            doc.songKey &&
+            doc.songKey.toLowerCase() !== lastSongKeyRef.current.toLowerCase()
+          ) {
+            break;
+          }
+          if (typeof doc.requestId === 'number' && doc.requestId > 0) {
+            if (doc.requestId < lastAcceptedReqIdRef.current) {
+              break;
+            }
+            lastAcceptedReqIdRef.current = doc.requestId;
+          }
+          setRawLyrics(doc);
           break;
+        }
         case 'main-window-revealed':
           setRevealCounter((n) => n + 1);
           break;
@@ -244,23 +272,15 @@ export const App: React.FC = () => {
         border = '1px solid rgba(255, 255, 255, 0.1)';
         break;
       case 'blur': {
-        // P0 #1: At 0% blurStrength, DWM blur is completely unloaded (ACCENT_DISABLED / DWMSBT_NONE).
-        // Frontend renders ONLY a clean single-layer rgba tint with backdropFilter: 'none' (zero milky veil!).
-        if (blurStrength <= 0) {
-          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.45, a)})`;
-        } else {
-          const baseAlpha = Math.min(0.18, a * 0.25);
-          const factor =
-            blurStrength <= 50
-              ? 0.30 + (blurStrength / 50) * 0.70
-              : 1.0 + ((blurStrength - 50) / 50) * 0.75;
-          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.28, baseAlpha * factor)})`;
-        }
+        // v1.6.1 Continuous Composition Blur:
+        // Windows.UI.Composition drives pure continuous GaussianBlur (0%..100%) on the GPU behind WebView2,
+        // while CSS applies the exact brightness/opacity-folded tint consistently across 0%..100% with ZERO tint cliff!
+        background = a > 0.01 ? `rgba(${r}, ${g}, ${b}, ${Math.min(0.65, a)})` : 'transparent';
         border = '1px solid rgba(255, 255, 255, 0.08)';
         break;
       }
       case 'acrylic':
-        background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.32, a * 0.36)})`;
+        background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.68, Math.max(0.22, a))})`;
         border = '1px solid rgba(255, 255, 255, 0.14)';
         break;
     }

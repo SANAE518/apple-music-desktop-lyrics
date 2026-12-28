@@ -67,6 +67,8 @@ public sealed class LyricsHostForm : Form
     private bool _webReady;
     private bool _applyingLayout;
     private bool _cleanedUp;
+    private long _trackRequestId;
+    private CompositionBackdropController? _compositionBackdrop;
     private LyricDocumentDto? _currentLyrics;
     private string _resolvingSongKey = string.Empty;
     private volatile bool _isResolving;
@@ -95,8 +97,9 @@ public sealed class LyricsHostForm : Form
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         BackColor = Color.Black;
-        // Start hidden (Opacity=0) during 3-second Splash Screen so main lyrics window never flashes early
-        Opacity = 0.0;
+        // Start parked safely off-screen during 3-second Splash Screen instead of using Form.Opacity=0
+        // (avoids WS_EX_LAYERED vs WS_EX_NOREDIRECTIONBITMAP conflicts while letting WebView2 measure real dimensions!)
+        Location = new Point(-32000, -32000);
         // v1.2/v1.3 (Section 2.1): Minimum floating size 260x240px
         MinimumSize = new Size(260, 240);
         Text = "Apple Music 桌面歌词";
@@ -181,13 +184,15 @@ public sealed class LyricsHostForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= Win32Interop.WS_EX_TOOLWINDOW;
+            cp.ExStyle |= Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_NOREDIRECTIONBITMAP;
             return cp;
         }
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)
     {
+        if (_compositionBackdrop is { IsActive: true })
+            return;
         try
         {
             var hdc = e.Graphics.GetHdc();
@@ -212,8 +217,24 @@ public sealed class LyricsHostForm : Form
             _splashForm = new SplashScreenForm();
             _splashForm.Show();
 
-            ApplyLayoutGeometry();
-            // Keep main window non-interactive & completely invisible until splash completes
+            // Attach Windows.UI.Composition continuous HostBackdrop GaussianBlur visual tree behind WebView2
+            _compositionBackdrop = new CompositionBackdropController();
+            if (_compositionBackdrop.TryAttach(Handle))
+            {
+                Win32Interop.InitializeCompositionHostFrame(Handle);
+                _compositionBackdrop.SetHidden(true);
+            }
+            else
+            {
+                _compositionBackdrop.Dispose();
+                _compositionBackdrop = null;
+            }
+
+            // Size the window to its exact target dimensions off-screen during splash so WebView2
+            // pre-renders lyrics at true client width/height without flashing early on the desktop.
+            ApplyLayoutGeometry(animate: false, keepOffScreen: true);
+            Win32Interop.SetHighRefreshPowerPolicy(_configStore.Current.FrameRateMode == 120);
+            // Keep main window non-interactive until splash completes
             Win32Interop.SetClickThrough(Handle, true);
             _tray.SyncState(_configStore.Current);
 
@@ -261,7 +282,8 @@ public sealed class LyricsHostForm : Form
             if (!IsDisposed && !_cleanedUp)
             {
                 var revealSnap = await _smtc.ForceRefreshAsync();
-                Opacity = 1.0;
+                ApplyLayoutGeometry(animate: false, keepOffScreen: false);
+                _compositionBackdrop?.SetHidden(false);
                 ApplyBackdropAndCornersImmediate(forceReapply: true);
                 SyncTopMostAndChildZOrder();
                 ApplyEffectiveClickThrough();
@@ -346,7 +368,11 @@ public sealed class LyricsHostForm : Form
                 _splashForm = null;
             }
             catch { }
-            if (!IsDisposed) Opacity = 1.0;
+            if (!IsDisposed)
+            {
+                ApplyLayoutGeometry(animate: false, keepOffScreen: false);
+                _compositionBackdrop?.SetHidden(false);
+            }
         }
     }
 
@@ -374,7 +400,17 @@ public sealed class LyricsHostForm : Form
         );
         Directory.CreateDirectory(userDataFolder);
 
-        _sharedWebEnv = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+        // v1.6.1 (Fix #8): Prevent Chromium/WebView2 from throttling unfocused or click-through
+        // rAF cadence down to 60Hz/low-FPS when 120Hz high-refresh mode is enabled.
+        var envOptions = new CoreWebView2EnvironmentOptions
+        {
+            AdditionalBrowserArguments =
+                "--disable-background-timer-throttling " +
+                "--disable-renderer-backgrounding " +
+                "--disable-backgrounding-occluded-windows " +
+                "--disable-features=CalculateNativeWinOcclusion"
+        };
+        _sharedWebEnv = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
         await _webView.EnsureCoreWebView2Async(_sharedWebEnv);
         _webView.DefaultBackgroundColor = Color.Transparent;
 
@@ -618,7 +654,7 @@ public sealed class LyricsHostForm : Form
                     version = AppLogger.AppVersion,
                     repoUrl = UpdateService.RepoUrl,
                     logsDir = AppLogger.LogsDirectory,
-                    changelogMarkdown = AppLogger.ReadEmbeddedChangelog()
+                    changelogMarkdown = AppLogger.ReadEmbeddedBriefChangelog()
                 }
             }, JsonOpts));
             _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "update-state", payload = _updateService.LastResult }, JsonOpts));
@@ -724,7 +760,7 @@ public sealed class LyricsHostForm : Form
                         version = AppLogger.AppVersion,
                         repoUrl = UpdateService.RepoUrl,
                         logsDir = AppLogger.LogsDirectory,
-                        changelogMarkdown = AppLogger.ReadEmbeddedChangelog()
+                        changelogMarkdown = AppLogger.ReadEmbeddedBriefChangelog()
                     });
                     PostToAllFrontends("update-state", _updateService.LastResult);
                     PushWindowMetricsToFrontend();
@@ -877,6 +913,27 @@ public sealed class LyricsHostForm : Form
                     SetClickThrough(!_configStore.Current.ClickThrough);
                     break;
 
+                case "reset-window-and-text":
+                    {
+                        var cfg = _configStore.Current;
+                        cfg.LayoutMode = "dock-right";
+                        cfg.ScreenSide = "right";
+                        cfg.DockWidthPercent = 24.0;
+                        cfg.FloatingX = 100;
+                        cfg.FloatingY = 80;
+                        cfg.FloatingWidth = 460;
+                        cfg.FloatingHeight = 820;
+                        cfg.TextAlign = "auto";
+                        cfg.FontSize = 26;
+                        _configStore.Save();
+                        ApplyLayoutGeometry(animate: true);
+                        PushWindowMetricsToFrontend();
+                        _tray.SyncState(cfg);
+                        PushConfigToFrontend();
+                        PostToAllFrontends("toast", new { message = "已重置窗口和文本位置大小" });
+                    }
+                    break;
+
                 case "refresh-lyrics":
                     if (_smtc.LastSnapshot.HasSession)
                     {
@@ -906,6 +963,7 @@ public sealed class LyricsHostForm : Form
                             var applied = await _pipeline.ApplyManualCandidateAsync(cand, transOnly, _smtc.LastSnapshot, _currentLyrics, CancellationToken.None);
                             if (applied is not null)
                             {
+                                applied.RequestId = Interlocked.Increment(ref _trackRequestId);
                                 _currentLyrics = applied;
                                 PostToFrontend("lyrics", applied);
                                 PushCacheStatsToFrontend();
@@ -939,6 +997,7 @@ public sealed class LyricsHostForm : Form
                         string sysAccent = Win32Interop.GetWindowsAccentColorHex();
                         _configStore.ResetToDefaults(_appleApi.HasUserToken, sysAccent, _appleApi.Storefront);
                         AutoStartHelper.SetEnabled(false);
+                        Win32Interop.SetHighRefreshPowerPolicy(_configStore.Current.FrameRateMode == 120);
                         ApplyLayoutGeometry(animate: true);
                         ApplyWindowModes();
                         _tray.SyncState(_configStore.Current);
@@ -1113,6 +1172,16 @@ public sealed class LyricsHostForm : Form
                     }
                     break;
 
+                case "open-detailed-changelog":
+                    {
+                        var openedPath = AppLogger.OpenDetailedChangelogTxt();
+                        if (string.IsNullOrWhiteSpace(openedPath))
+                        {
+                            PostToAllFrontends("toast", new { message = "打开详细更新内容文档失败" });
+                        }
+                    }
+                    break;
+
                 case "dismiss-crash-report":
                     AppLogger.ClearPendingCrashReport();
                     PostToAllFrontends("pending-crash-report", null);
@@ -1216,6 +1285,7 @@ public sealed class LyricsHostForm : Form
                 if (ok)
                 {
                     AutoStartHelper.SetEnabled(_configStore.Current.AutoStart);
+                    Win32Interop.SetHighRefreshPowerPolicy(_configStore.Current.FrameRateMode == 120);
                     ApplyLayoutGeometry(animate: true);
                     ApplyWindowModes();
                     _tray.SyncState(_configStore.Current);
@@ -1278,6 +1348,8 @@ public sealed class LyricsHostForm : Form
         bool topMostChanged = false;
         bool clickThroughChanged = false;
         bool defaultSourceChanged = false;
+        bool customSourcesChanged = false;
+        bool frameRateChanged = false;
 
         var metrics = Win32Interop.GetMonitorDockMetrics(Handle, cfg.MonitorDeviceName);
         int maxW50 = Math.Max(260, (int)Math.Floor(metrics.RcMonitor.Width * 0.50));
@@ -1353,13 +1425,77 @@ public sealed class LyricsHostForm : Form
         if (patch.TryGetProperty("animationMode", out var am) && am.GetString() is string ams && (ams == "fluid" || ams == "smooth"))
             cfg.AnimationMode = ams;
         if (patch.TryGetProperty("frameRateMode", out var frm) && frm.TryGetInt32(out var frmv) && (frmv == 60 || frmv == 120))
+        {
+            if (cfg.FrameRateMode != frmv) frameRateChanged = true;
             cfg.FrameRateMode = frmv;
+        }
         if (patch.TryGetProperty("autoCheckUpdates", out var acu) && acu.ValueKind is JsonValueKind.True or JsonValueKind.False)
             cfg.AutoCheckUpdates = acu.GetBoolean();
-        if (patch.TryGetProperty("defaultLyricsSource", out var dls) && dls.GetString() is string dlss
-            && dlss is ("apple-api" or "amll-db" or "netease" or "qq" or "lrclib"))
+        if (patch.TryGetProperty("customLyricsSources", out var clsEl) && clsEl.ValueKind == JsonValueKind.Array)
         {
-            if (!string.Equals(cfg.DefaultLyricsSource, dlss, StringComparison.OrdinalIgnoreCase))
+            try
+            {
+                var incoming = JsonSerializer.Deserialize<List<CustomLyricsSourceConfig>>(clsEl.GetRawText(), JsonOpts) ?? new();
+                var sanitized = new List<CustomLyricsSourceConfig>();
+                int idx = 1;
+                foreach (var src in incoming)
+                {
+                    if (src is null) continue;
+                    string url = (src.UrlTemplate ?? string.Empty).Trim();
+                    string name = (src.Name ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url)) continue;
+                    if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                        && !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string id = (src.Id ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(id) || !id.StartsWith("custom-", StringComparison.OrdinalIgnoreCase))
+                        id = $"custom-{Guid.NewGuid():N}"[..15];
+
+                    string fmt = (src.Format ?? "auto").Trim().ToLowerInvariant();
+                    if (fmt is not ("auto" or "ttml" or "lrc" or "json")) fmt = "auto";
+
+                    var cleanHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (src.Headers is not null)
+                    {
+                        foreach (var kv in src.Headers)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                                cleanHeaders[kv.Key.Trim()] = kv.Value.Trim();
+                        }
+                    }
+
+                    sanitized.Add(new CustomLyricsSourceConfig
+                    {
+                        Id = id,
+                        Name = name,
+                        UrlTemplate = url,
+                        Format = fmt,
+                        JsonLyricPath = (src.JsonLyricPath ?? string.Empty).Trim(),
+                        JsonTranslationPath = (src.JsonTranslationPath ?? string.Empty).Trim(),
+                        JsonRomajiPath = (src.JsonRomajiPath ?? string.Empty).Trim(),
+                        Headers = cleanHeaders,
+                        Enabled = src.Enabled,
+                        Priority = idx++
+                    });
+                }
+                cfg.CustomLyricsSources = sanitized;
+                customSourcesChanged = true;
+
+                // Fall back to default AMLL if active default source was a removed/disabled custom source
+                if (cfg.DefaultLyricsSource.StartsWith("custom-", StringComparison.OrdinalIgnoreCase)
+                    && !cfg.CustomLyricsSources.Any(s => s.Enabled && string.Equals(s.Id, cfg.DefaultLyricsSource, StringComparison.OrdinalIgnoreCase)))
+                {
+                    cfg.DefaultLyricsSource = "amll-db";
+                    defaultSourceChanged = true;
+                }
+            }
+            catch { }
+        }
+        if (patch.TryGetProperty("defaultLyricsSource", out var dls) && dls.GetString() is string dlss)
+        {
+            bool isBuiltin = dlss is ("amll-db" or "apple-api" or "netease" or "qq" or "lrclib");
+            bool isEnabledCustom = cfg.CustomLyricsSources.Any(s => s.Enabled && string.Equals(s.Id, dlss, StringComparison.OrdinalIgnoreCase));
+            if ((isBuiltin || isEnabledCustom) && !string.Equals(cfg.DefaultLyricsSource, dlss, StringComparison.OrdinalIgnoreCase))
             {
                 cfg.DefaultLyricsSource = dlss;
                 defaultSourceChanged = true;
@@ -1377,7 +1513,8 @@ public sealed class LyricsHostForm : Form
             cfg.EnableScale = esc.GetBoolean();
         if (patch.TryGetProperty("globalOffsetMs", out var go) && go.TryGetInt32(out var gov))
             cfg.GlobalOffsetMs = Math.Clamp(gov, -3000, 3000);
-        if (patch.TryGetProperty("textAlign", out var ta) && ta.GetString() is string tas)
+        if (patch.TryGetProperty("textAlign", out var ta) && ta.GetString() is string tas
+            && tas is ("auto" or "mirror" or "left" or "center" or "right"))
             cfg.TextAlign = tas;
         if (patch.TryGetProperty("showRomaji", out var sr) && sr.ValueKind is JsonValueKind.True or JsonValueKind.False)
             cfg.ShowRomaji = sr.GetBoolean();
@@ -1412,20 +1549,24 @@ public sealed class LyricsHostForm : Form
         }
         if (backdropChanged)
         {
-            if (backdropModeBoundary || !isPreview)
+            if (_compositionBackdrop is { IsActive: true })
                 ApplyBackdropAndCornersImmediate(forceReapply: false);
+            else if (backdropModeBoundary || !isPreview)
+                ApplyBackdropAndCornersImmediate(forceReapply: backdropModeBoundary);
             else
                 ScheduleThrottledBackdropApply();
         }
         if (topMostChanged) SyncTopMostAndChildZOrder();
         if (clickThroughChanged) ApplyEffectiveClickThrough();
+        if (frameRateChanged) Win32Interop.SetHighRefreshPowerPolicy(cfg.FrameRateMode == 120);
 
         if (!isPreview) _tray.SyncState(cfg);
         PushConfigToFrontend();
 
-        if (defaultSourceChanged && _smtc.LastSnapshot.HasSession && !string.IsNullOrWhiteSpace(_smtc.LastSnapshot.Title))
+        if ((defaultSourceChanged || customSourcesChanged) && !isPreview && _smtc.LastSnapshot.HasSession && !string.IsNullOrWhiteSpace(_smtc.LastSnapshot.Title))
         {
-            _pipeline.ClearManualOverride(_smtc.LastSnapshot.SongKey);
+            if (defaultSourceChanged)
+                _pipeline.ClearManualOverride(_smtc.LastSnapshot.SongKey);
             _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
             TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
         }
@@ -1465,6 +1606,7 @@ public sealed class LyricsHostForm : Form
     {
         if (!snapshot.HasSession)
         {
+            Interlocked.Increment(ref _trackRequestId);
             try { _lyricsCts?.Cancel(); } catch { }
             _isResolving = false;
             _resolvingSongKey = string.Empty;
@@ -1494,14 +1636,18 @@ public sealed class LyricsHostForm : Form
 
     private void OnSmtcTrackChanged(PlaybackSnapshot snapshot)
     {
+        long reqId = Interlocked.Increment(ref _trackRequestId);
+        try { _lyricsCts?.Cancel(); } catch { }
         try { _searchCts?.Cancel(); } catch { }
         _autoCalibrator.StopSession();
         int songOff = !string.IsNullOrWhiteSpace(snapshot.SongKey)
             && _configStore.Current.SongOffsetsMs.TryGetValue(snapshot.SongKey, out var v) ? v : 0;
         _autoCalibrator.UpdatePlaybackState(snapshot, _configStore.Current.GlobalOffsetMs, songOff);
 
+        // v1.6.1 (Fix #10): Immediately clear previous track lyrics on frame 0 with monotonic RequestId
         _currentLyrics = new LyricDocumentDto
         {
+            RequestId = reqId,
             SongKey = snapshot.SongKey,
             PrimarySource = "none",
             IsFinal = false,
@@ -1509,21 +1655,25 @@ public sealed class LyricsHostForm : Form
         };
         PostToAllFrontends("playback", snapshot);
         PostToFrontend("lyrics", _currentLyrics);
-        TriggerLyricsResolution(snapshot, forceRefresh: false);
+        TriggerLyricsResolution(snapshot, forceRefresh: false, explicitReqId: reqId);
     }
 
     private void OnAppleCacheFileChanged()
     {
         var snap = _smtc.LastSnapshot;
         if (!snap.HasSession || string.IsNullOrWhiteSpace(snap.Title)) return;
+        long snapshotReqId = Volatile.Read(ref _trackRequestId);
 
         _ = Task.Run(async () =>
         {
             try
             {
                 var upgraded = await _pipeline.TrySilentCacheUpgradeAsync(snap, _currentLyrics, CancellationToken.None);
-                if (upgraded is not null && string.Equals(upgraded.SongKey, _smtc.LastSnapshot.SongKey, StringComparison.OrdinalIgnoreCase))
+                if (upgraded is not null
+                    && snapshotReqId == Volatile.Read(ref _trackRequestId)
+                    && string.Equals(upgraded.SongKey, _smtc.LastSnapshot.SongKey, StringComparison.OrdinalIgnoreCase))
                 {
+                    upgraded.RequestId = snapshotReqId;
                     _currentLyrics = upgraded;
                     PostToFrontend("lyrics", upgraded);
                     PushCacheStatsToFrontend();
@@ -1533,9 +1683,10 @@ public sealed class LyricsHostForm : Form
         });
     }
 
-    private void TriggerLyricsResolution(PlaybackSnapshot snapshot, bool forceRefresh)
+    private void TriggerLyricsResolution(PlaybackSnapshot snapshot, bool forceRefresh, long? explicitReqId = null)
     {
         if (!forceRefresh
+            && explicitReqId is null
             && _isResolving
             && !string.IsNullOrWhiteSpace(snapshot.SongKey)
             && string.Equals(_resolvingSongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase))
@@ -1543,12 +1694,19 @@ public sealed class LyricsHostForm : Form
             return;
         }
 
+        long reqId = explicitReqId ?? Interlocked.Increment(ref _trackRequestId);
         _resolvingSongKey = snapshot.SongKey;
         _isResolving = true;
         try { _lyricsCts?.Cancel(); } catch { }
         var localCts = new CancellationTokenSource();
         _lyricsCts = localCts;
         var ct = localCts.Token;
+
+        bool IsStillCurrentRequest()
+            => !ct.IsCancellationRequested
+               && reqId == Volatile.Read(ref _trackRequestId)
+               && (!_smtc.LastSnapshot.HasSession
+                   || string.Equals(_smtc.LastSnapshot.SongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase));
 
         _ = Task.Run(async () =>
         {
@@ -1559,8 +1717,10 @@ public sealed class LyricsHostForm : Form
                     forceRefresh,
                     progressive =>
                     {
-                        if (!ct.IsCancellationRequested)
+                        if (IsStillCurrentRequest()
+                            && string.Equals(progressive.SongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase))
                         {
+                            progressive.RequestId = reqId;
                             _currentLyrics = progressive;
                             PostToFrontend("lyrics", progressive);
                         }
@@ -1568,7 +1728,11 @@ public sealed class LyricsHostForm : Form
                     ct
                 );
 
-                if (ct.IsCancellationRequested) return;
+                if (!IsStillCurrentRequest()
+                    || !string.Equals(doc.SongKey, snapshot.SongKey, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                doc.RequestId = reqId;
                 _currentLyrics = doc;
                 PostToFrontend("lyrics", doc);
                 PushCacheStatsToFrontend();
@@ -1649,7 +1813,7 @@ public sealed class LyricsHostForm : Form
         catch { }
     }
 
-    private void ApplyLayoutGeometry(bool animate = false)
+    private void ApplyLayoutGeometry(bool animate = false, bool keepOffScreen = false)
     {
         CancelSlideAnimation();
         var cfg = _configStore.Current;
@@ -1686,6 +1850,24 @@ public sealed class LyricsHostForm : Form
             int winCenter = x + w / 2;
             int monCenter = mon.Left + mon.Width / 2;
             targetSide = winCenter >= monCenter ? "right" : "left";
+        }
+
+        if (keepOffScreen)
+        {
+            _applyingLayout = true;
+            try
+            {
+                if (IsHandleCreated)
+                    Win32Interop.SetWindowBoundsPhysical(Handle, -32000, -32000, target.Width, target.Height);
+                else
+                    SetBounds(-32000, -32000, target.Width, target.Height);
+                cfg.ScreenSide = targetSide;
+            }
+            finally
+            {
+                _applyingLayout = false;
+            }
+            return;
         }
 
         bool shouldAnimate = animate
@@ -1859,7 +2041,7 @@ public sealed class LyricsHostForm : Form
 
     private void ScheduleSaveFloatingGeometry()
     {
-        if (_applyingLayout || !Visible || _cleanedUp) return;
+        if (!_splashFinished || _applyingLayout || !Visible || _cleanedUp) return;
         var cfg = _configStore.Current;
         if (cfg.LayoutMode == "floating")
         {
@@ -1885,7 +2067,7 @@ public sealed class LyricsHostForm : Form
 
     private void SaveFloatingGeometry()
     {
-        if (_applyingLayout || !IsHandleCreated || IsDisposed || _cleanedUp) return;
+        if (!_splashFinished || _applyingLayout || !IsHandleCreated || IsDisposed || _cleanedUp) return;
         try
         {
             var cfg = _configStore.Current;
@@ -1974,7 +2156,18 @@ public sealed class LyricsHostForm : Form
         _lastDwmApplyUtc = DateTime.UtcNow;
 
         var cfg = _configStore.Current;
-        Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb(), cfg.BlurStrength, forceReapply);
+        if (_compositionBackdrop is { IsActive: true })
+        {
+            if (forceReapply)
+            {
+                Win32Interop.InitializeCompositionHostFrame(Handle);
+            }
+            _compositionBackdrop.Apply(cfg.BackdropStyle, cfg.BlurStrength);
+        }
+        else
+        {
+            Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb(), cfg.BlurStrength, forceReapply);
+        }
         if (_webView.CoreWebView2 is not null)
         {
             _webView.DefaultBackgroundColor = Color.Transparent;
@@ -2028,7 +2221,7 @@ public sealed class LyricsHostForm : Form
         {
             _configStore.Current.BackdropStyle = style;
             _configStore.Save();
-            ApplyBackdropAndCorners();
+            ApplyBackdropAndCornersImmediate(forceReapply: true);
             _tray.SyncState(_configStore.Current);
             PushConfigToFrontend();
         };
@@ -2226,6 +2419,7 @@ public sealed class LyricsHostForm : Form
         try { _slideTimer.Dispose(); } catch { }
         try { SaveFloatingGeometry(); } catch { }
         try { if (IsHandleCreated) Win32Interop.ClearBackdropCache(Handle); } catch { }
+        try { _compositionBackdrop?.Dispose(); _compositionBackdrop = null; } catch { }
         try { if (_splashForm is { IsDisposed: false }) { _splashForm.Close(); _splashForm.Dispose(); } } catch { }
         try { if (_crashWindow is { IsDisposed: false }) { _crashWindow.Close(); _crashWindow.Dispose(); } } catch { }
         try { if (_settingsWindow is { IsDisposed: false }) { _settingsWindow.Close(); _settingsWindow.Dispose(); } } catch { }

@@ -23,8 +23,9 @@ public sealed class LyricLineDto
 
 public sealed class LyricDocumentDto
 {
+    public long RequestId { get; set; }
     public string SongKey { get; set; } = string.Empty;
-    public string PrimarySource { get; set; } = "none"; // "apple-cache" | "amll-db" | "netease" | "qq" | "lrclib" | "none"
+    public string PrimarySource { get; set; } = "none"; // "amll-db" | "apple-api" | "apple-cache" | "netease" | "qq" | "lrclib" | "custom-*" | "none"
     public string? TranslationSource { get; set; }
     public string? RomajiSource { get; set; }
     public string? CatalogId { get; set; }

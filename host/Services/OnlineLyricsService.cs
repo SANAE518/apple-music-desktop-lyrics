@@ -341,6 +341,200 @@ public sealed class OnlineLyricsService
         return doc.Lines.Count > 0 ? doc : null;
     }
 
+    // ==================== TIER 4: USER CUSTOM LYRICS SOURCES (v1.6.1 Req #2) ====================
+
+    public async Task<LyricDocumentDto?> FetchCustomSourceAsync(
+        CustomLyricsSourceConfig source,
+        PlaybackSnapshot playback,
+        string? catalogId,
+        CancellationToken ct)
+    {
+        if (source is null || !source.Enabled || string.IsNullOrWhiteSpace(source.Id) || string.IsNullOrWhiteSpace(source.UrlTemplate))
+            return null;
+
+        string urlTemplate = source.UrlTemplate.Trim();
+        if (!urlTemplate.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            && !urlTemplate.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        // If template explicitly requires {catalogId} and we do not have one yet, skip cleanly
+        if (urlTemplate.Contains("{catalogId}", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(catalogId))
+            return null;
+
+        string durationSec = ((int)Math.Round(Math.Max(0, playback.DurationMs) / 1000.0)).ToString();
+        string durationMs = ((long)Math.Round(Math.Max(0, playback.DurationMs))).ToString();
+
+        string resolvedUrl = ReplaceCaseInsensitive(urlTemplate, "{title}", Uri.EscapeDataString(playback.Title ?? string.Empty));
+        resolvedUrl = ReplaceCaseInsensitive(resolvedUrl, "{artist}", Uri.EscapeDataString(playback.Artist ?? string.Empty));
+        resolvedUrl = ReplaceCaseInsensitive(resolvedUrl, "{album}", Uri.EscapeDataString(playback.Album ?? string.Empty));
+        resolvedUrl = ReplaceCaseInsensitive(resolvedUrl, "{duration}", durationSec);
+        resolvedUrl = ReplaceCaseInsensitive(resolvedUrl, "{durationMs}", durationMs);
+        resolvedUrl = ReplaceCaseInsensitive(resolvedUrl, "{catalogId}", Uri.EscapeDataString(catalogId ?? string.Empty));
+
+        if (!Uri.TryCreate(resolvedUrl, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            return null;
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5.5));
+
+            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+            if (source.Headers is { Count: > 0 })
+            {
+                foreach (var kv in source.Headers)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                    {
+                        req.Headers.TryAddWithoutValidation(kv.Key.Trim(), kv.Value.Trim());
+                    }
+                }
+            }
+
+            using var resp = await _http.SendAsync(req, timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string body = await ReadUtf8Async(resp, timeoutCts.Token);
+            if (string.IsNullOrWhiteSpace(body)) return null;
+
+            string format = (source.Format ?? "auto").Trim().ToLowerInvariant();
+            string trimmed = body.TrimStart();
+
+            if (format == "ttml" || (format == "auto" && trimmed.Contains("<tt", StringComparison.OrdinalIgnoreCase)))
+            {
+                var ttmlDoc = TtmlParser.Parse(body, source.Id, catalogId);
+                ttmlDoc.SongKey = playback.SongKey;
+                return ttmlDoc.Lines.Count > 0 ? ttmlDoc : null;
+            }
+
+            if (format == "json" || (format == "auto" && (trimmed.StartsWith('{') || trimmed.StartsWith('['))))
+            {
+                try
+                {
+                    using var jdoc = JsonDocument.Parse(body);
+                    var root = jdoc.RootElement;
+
+                    string? lyricText = !string.IsNullOrWhiteSpace(source.JsonLyricPath)
+                        ? ExtractJsonPathString(root, source.JsonLyricPath)
+                        : FirstNonEmptyJsonPath(root, "ttml", "yrc.lyric", "lrc.lyric", "syncedLyrics", "lyric", "lyrics", "data.ttml", "data.lyric", "data.lyrics", "0.syncedLyrics", "0.lyric");
+
+                    if (string.IsNullOrWhiteSpace(lyricText)) return null;
+
+                    string? transText = !string.IsNullOrWhiteSpace(source.JsonTranslationPath)
+                        ? ExtractJsonPathString(root, source.JsonTranslationPath)
+                        : FirstNonEmptyJsonPath(root, "tlyric.lyric", "trans", "translation", "translatedLyrics", "data.translation", "data.trans");
+
+                    string? romaText = !string.IsNullOrWhiteSpace(source.JsonRomajiPath)
+                        ? ExtractJsonPathString(root, source.JsonRomajiPath)
+                        : FirstNonEmptyJsonPath(root, "romalrc.lyric", "romaji", "romanLyrics", "data.romaji");
+
+                    if (lyricText.Contains("<tt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var parsedTtml = TtmlParser.Parse(lyricText, source.Id, catalogId);
+                        parsedTtml.SongKey = playback.SongKey;
+                        if (!parsedTtml.HasTranslation && !string.IsNullOrWhiteSpace(transText))
+                        {
+                            var transDoc = LrcParser.BuildDocumentFromTracks(source.Id, transText, isYrc: false, null, null);
+                            if (transDoc.Lines.Count > 0 && LrcParser.MergeAuxTrack(parsedTtml.Lines, transDoc.Lines, isTranslation: true))
+                            {
+                                parsedTtml.HasTranslation = true;
+                                parsedTtml.TranslationSource = source.Id;
+                            }
+                        }
+                        if (!parsedTtml.HasRomaji && !string.IsNullOrWhiteSpace(romaText))
+                        {
+                            var romaDoc = LrcParser.BuildDocumentFromTracks(source.Id, romaText, isYrc: false, null, null);
+                            if (romaDoc.Lines.Count > 0 && LrcParser.MergeAuxTrack(parsedTtml.Lines, romaDoc.Lines, isTranslation: false))
+                            {
+                                parsedTtml.HasRomaji = true;
+                                parsedTtml.RomajiSource = source.Id;
+                            }
+                        }
+                        return parsedTtml.Lines.Count > 0 ? parsedTtml : null;
+                    }
+
+                    var parsedJsonLrc = LrcParser.BuildDocumentFromTracks(source.Id, lyricText, isYrc: LooksLikeYrc(lyricText), transText, romaText);
+                    parsedJsonLrc.SongKey = playback.SongKey;
+                    return parsedJsonLrc.Lines.Count > 0 ? parsedJsonLrc : null;
+                }
+                catch
+                {
+                    if (format == "json") return null;
+                }
+            }
+
+            var lrcDoc = LrcParser.BuildDocumentFromTracks(source.Id, body, isYrc: LooksLikeYrc(body), null, null);
+            lrcDoc.SongKey = playback.SongKey;
+            return lrcDoc.Lines.Count > 0 ? lrcDoc : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool LooksLikeYrc(string text)
+        => !string.IsNullOrWhiteSpace(text)
+           && text.Contains('[')
+           && text.Contains('(')
+           && System.Text.RegularExpressions.Regex.IsMatch(text, @"\[\d+,\d+\]");
+
+    private static string ReplaceCaseInsensitive(string input, string token, string value)
+        => input.Replace(token, value, StringComparison.OrdinalIgnoreCase);
+
+    private static string? FirstNonEmptyJsonPath(JsonElement root, params string[] paths)
+    {
+        foreach (var path in paths)
+        {
+            var val = ExtractJsonPathString(root, path);
+            if (!string.IsNullOrWhiteSpace(val)) return val;
+        }
+        return null;
+    }
+
+    private static string? ExtractJsonPathString(JsonElement root, string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        JsonElement current = root;
+        var segments = path.Trim().Replace("[", ".").Replace("]", "").Split('.', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var rawSeg in segments)
+        {
+            var seg = rawSeg.Trim();
+            if (current.ValueKind == JsonValueKind.Array && int.TryParse(seg, out int idx))
+            {
+                if (idx < 0 || idx >= current.GetArrayLength()) return null;
+                current = current[idx];
+            }
+            else if (current.ValueKind == JsonValueKind.Object)
+            {
+                if (current.TryGetProperty(seg, out var next))
+                {
+                    current = next;
+                }
+                else
+                {
+                    bool matched = false;
+                    foreach (var prop in current.EnumerateObject())
+                    {
+                        if (string.Equals(prop.Name, seg, StringComparison.OrdinalIgnoreCase))
+                        {
+                            current = prop.Value;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) return null;
+                }
+            }
+            else
+            {
+                return null;
+            }
+        }
+        return current.ValueKind == JsonValueKind.String ? current.GetString() : null;
+    }
+
     // ==================== HELPERS ====================
 
     private static string? GetNestedString(JsonElement root, string prop1, string prop2)

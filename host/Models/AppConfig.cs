@@ -2,7 +2,7 @@ namespace AppleMusicLyrics.Models;
 
 public sealed class AppConfig
 {
-    public int ConfigVersion { get; set; } = 7;
+    public int ConfigVersion { get; set; } = 8;
 
     // Layout: "dock-left" | "dock-right" | "floating"
     public string LayoutMode { get; set; } = "dock-right";
@@ -13,8 +13,11 @@ public sealed class AppConfig
     // Dock width as percentage of monitor width (18 - 50, hard cap 50%, default 24)
     public double DockWidthPercent { get; set; } = 24.0;
 
-    // Default preferred lyrics source: "apple-api" | "amll-db" | "netease" | "qq" | "lrclib"
-    public string DefaultLyricsSource { get; set; } = "apple-api";
+    // v1.6.1 Default preferred lyrics source: "amll-db" (default) | "apple-api" | "netease" | "qq" | "lrclib" | "custom-*"
+    public string DefaultLyricsSource { get; set; } = "amll-db";
+
+    // v1.6.1 User-defined custom lyrics sources (sorted by Priority ascending)
+    public List<CustomLyricsSourceConfig> CustomLyricsSources { get; set; } = new();
 
     // Floating window geometry & monitor/DPI memory (min 260x240)
     public int FloatingX { get; set; } = 100;
@@ -105,7 +108,8 @@ public sealed class AppConfig
 
     /// <summary>
     /// Returns the effective ARGB color applied to the backdrop.
-    /// When UseSystemAccent is enabled (for opaque / blur / acrylic), uses Windows accent RGB with current Alpha.
+    /// v1.6.1 (Fix #1): When UseSystemAccent is enabled, folds the picker's brightness (V) and alpha (A)
+    /// into SystemAccentHex so vivid Windows accent colors never wash out Blur/Acrylic into bright neon fog.
     /// </summary>
     public string GetEffectiveArgb()
     {
@@ -113,10 +117,11 @@ public sealed class AppConfig
         if (!UseSystemAccent || BackdropStyle is "normal" or "clear")
             return raw;
 
-        var (a, _, _, _) = Native.Win32Interop.ParseArgbHex(raw);
-        var (_, sr, sg, sb) = Native.Win32Interop.ParseArgbHex(SystemAccentHex);
-        if (BackdropStyle == "opaque") a = 0xFF;
-        return $"#{a:X2}{sr:X2}{sg:X2}{sb:X2}";
+        return Native.Win32Interop.ApplyBrightnessAndAlpha(
+            SystemAccentHex,
+            raw,
+            forceOpaque: BackdropStyle == "opaque"
+        );
     }
 
     public void SetActiveArgb(string argb)
@@ -162,6 +167,20 @@ public sealed class AppConfig
         CustomColorSlots[CustomColorSlotCursor] = normalized;
         CustomColorSlotCursor = (CustomColorSlotCursor + 1) % 5;
     }
+}
+
+public sealed class CustomLyricsSourceConfig
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string UrlTemplate { get; set; } = string.Empty;
+    public string Format { get; set; } = "auto"; // "auto" | "ttml" | "lrc" | "json"
+    public string JsonLyricPath { get; set; } = string.Empty;
+    public string JsonTranslationPath { get; set; } = string.Empty;
+    public string JsonRomajiPath { get; set; } = string.Empty;
+    public Dictionary<string, string> Headers { get; set; } = new();
+    public bool Enabled { get; set; } = true;
+    public int Priority { get; set; } = 100;
 }
 
 public sealed class ManualOverrideRef

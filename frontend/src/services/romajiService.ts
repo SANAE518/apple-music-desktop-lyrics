@@ -3,7 +3,7 @@ import KuromojiAnalyzer from 'kuroshiro-analyzer-kuromoji';
 import type { LyricDocumentDto } from '../types';
 
 const JAPANESE_REGEX = /[\u3040-\u309F\u30A0-\u30FF]/;
-const MAX_ROMAJI_CACHE_ENTRIES = 2000;
+const MAX_ROMAJI_CACHE_ENTRIES = 800;
 
 let kuroshiroPromise: Promise<Kuroshiro> | null = null;
 const lineCache = new Map<string, string>();
@@ -40,7 +40,12 @@ export async function convertLineToRomaji(line: string): Promise<string> {
   if (!trimmed || !hasJapaneseKana(trimmed)) return '';
 
   const cached = lineCache.get(trimmed);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    // True LRU: refresh entry recency on cache hit
+    lineCache.delete(trimmed);
+    lineCache.set(trimmed, cached);
+    return cached;
+  }
 
   try {
     const k = await getKuroshiro();
