@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pin,
   Lock,
@@ -8,7 +8,6 @@ import {
   RotateCcw,
   Download,
   Upload,
-  ShieldCheck,
   LogIn,
   CheckCircle2,
   Unlink,
@@ -22,6 +21,8 @@ import {
   RefreshCw,
   Copy,
   Mail,
+  FileText,
+  X,
 } from 'lucide-react';
 import {
   formatBytes,
@@ -32,9 +33,11 @@ import {
   type AutoCalibrationStatus,
   type BackdropStyle,
   type CacheStats,
+  type DefaultLyricsSource,
   type LayoutMode,
   type PlaybackSnapshot,
   type UpdateStateInfo,
+  type WindowMetricsInfo,
 } from '../types';
 import { postToHost } from '../bridge';
 import { clearRomajiCache } from '../services/romajiService';
@@ -51,8 +54,66 @@ interface SettingsPanelProps {
   cacheStats: CacheStats;
   autoCalStatus: AutoCalibrationStatus | null;
   appMeta: AppMetaInfo;
+  windowMetrics: WindowMetricsInfo;
   updateState: UpdateStateInfo;
   onNotify?: (message: string) => void;
+}
+
+const DEFAULT_SOURCE_OPTIONS: { id: DefaultLyricsSource; label: string }[] = [
+  { id: 'apple-api', label: 'Apple 官方' },
+  { id: 'amll-db', label: 'AMLL 逐字' },
+  { id: 'netease', label: '网易云' },
+  { id: 'qq', label: 'QQ 音乐' },
+  { id: 'lrclib', label: 'LRCLIB' },
+];
+
+interface ChangelogEntry {
+  title: string;
+  summary?: string;
+  groups: { heading: string; items: string[] }[];
+}
+
+function parseChangelogMarkdown(raw: string): ChangelogEntry[] {
+  if (!raw || !raw.trim()) return [];
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const entries: ChangelogEntry[] = [];
+  let current: ChangelogEntry | null = null;
+  let currentGroup: { heading: string; items: string[] } | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line === '---' || line.startsWith('# ')) continue;
+    if (line.startsWith('## ')) {
+      current = { title: line.slice(3).trim(), groups: [] };
+      entries.push(current);
+      currentGroup = null;
+    } else if (line.startsWith('### ') && current) {
+      currentGroup = { heading: line.slice(4).trim(), items: [] };
+      current.groups.push(currentGroup);
+    } else if (line.startsWith('> ') && current) {
+      current.summary = line.slice(2).trim();
+    } else if (line.startsWith('- ') && current) {
+      if (!currentGroup) {
+        currentGroup = { heading: '更新内容', items: [] };
+        current.groups.push(currentGroup);
+      }
+      currentGroup.items.push(line.slice(2).trim());
+    }
+  }
+  return entries;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
 }
 
 const BACKDROP_OPTIONS: { id: BackdropStyle; label: string }[] = [
@@ -87,14 +148,73 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   cacheStats,
   autoCalStatus,
   appMeta,
+  windowMetrics,
   updateState,
   onNotify,
 }) => {
   const [confirmMode, setConfirmMode] = useState<'none' | 'clear-cache' | 'reset-all'>('none');
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [resetTrackRecords, setResetTrackRecords] = useState(false);
   const [showManualToken, setShowManualToken] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // v1.6 (P0 #2): requestAnimationFrame coalesced preview + clean commit on pointer-up (eliminates slider stutter!)
+  const pendingPreviewRef = useRef<Record<string, unknown> | null>(null);
+  const lastPreviewRef = useRef<Record<string, unknown> | null>(null);
+  const previewRafRef = useRef<number>(0);
+
+  const patch = useCallback((obj: Record<string, unknown>) => {
+    postToHost('update-config', obj);
+  }, []);
+
+  const patchPreview = useCallback((obj: Record<string, unknown>) => {
+    pendingPreviewRef.current = { ...(pendingPreviewRef.current || {}), ...obj };
+    lastPreviewRef.current = { ...(lastPreviewRef.current || {}), ...obj };
+    if (!previewRafRef.current) {
+      previewRafRef.current = requestAnimationFrame(() => {
+        previewRafRef.current = 0;
+        const batch = pendingPreviewRef.current;
+        pendingPreviewRef.current = null;
+        if (batch) {
+          postToHost('update-config', { ...batch, __preview: true });
+        }
+      });
+    }
+  }, []);
+
+  const commitPreview = useCallback(() => {
+    if (previewRafRef.current) {
+      cancelAnimationFrame(previewRafRef.current);
+      previewRafRef.current = 0;
+    }
+    const merged = {
+      ...(lastPreviewRef.current || {}),
+      ...(pendingPreviewRef.current || {}),
+    };
+    pendingPreviewRef.current = null;
+    lastPreviewRef.current = null;
+    if (Object.keys(merged).length > 0) {
+      postToHost('update-config', { ...merged, __preview: false });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewRafRef.current) cancelAnimationFrame(previewRafRef.current);
+    };
+  }, []);
+
+  const changelogEntries = useMemo(
+    () => parseChangelogMarkdown(appMeta.changelogMarkdown || ''),
+    [appMeta.changelogMarkdown]
+  );
+
+  const maxWidthPx = Math.max(260, Math.floor((windowMetrics.maxWidthPx || 960)));
+  const maxHeightPx = Math.max(240, Math.floor((windowMetrics.maxHeightPx || 1080)));
+  const clampedFloatingWidth = Math.max(260, Math.min(maxWidthPx, Math.round(config.floatingWidth || 460)));
+  const clampedFloatingHeight = Math.max(240, Math.min(maxHeightPx, Math.round(config.floatingHeight || 820)));
+  const clampedDockWidthPct = Math.max(18, Math.min(50, Math.round(config.dockWidthPercent || 24)));
 
   const handleCopyText = async (key: string, value: string, label: string) => {
     try {
@@ -134,7 +254,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     Math.min(100, Math.round(config.blurStrength ?? 50))
   );
   const blurStrengthLabel =
-    currentBlurStrength <= 5
+    currentBlurStrength === 0
       ? '清透无模糊'
       : currentBlurStrength <= 25
         ? '轻微模糊'
@@ -150,8 +270,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   const songKey = playback?.songKey || '';
   const currentSongOffset = songKey ? config.songOffsetsMs[songKey] || 0 : 0;
-
-  const patch = (obj: Record<string, unknown>) => postToHost('update-config', obj);
 
   const handleConfirmClearCache = () => {
     clearRomajiCache();
@@ -220,15 +338,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     type="range"
                     min={0}
                     max={100}
-                    step={5}
+                    step={1}
                     style={{ ['--pct' as string]: `${currentBlurStrength}%` }}
                     value={currentBlurStrength}
-                    onChange={(e) => patch({ blurStrength: Number(e.target.value) })}
+                    onChange={(e) => patchPreview({ blurStrength: Number(e.target.value) })}
+                    onPointerUp={commitPreview}
+                    onKeyUp={commitPreview}
                   />
                   <div className="slider-ticks">
-                    <span>清透</span>
-                    <span>标准</span>
-                    <span>强磨砂</span>
+                    <span>0% 清透卸载模糊</span>
+                    <span>50% 标准</span>
+                    <span>100% 强磨砂</span>
                   </div>
                 </div>
               )}
@@ -241,6 +361,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   systemAccentHex={config.systemAccentHex || '#0078D4'}
                   customColorSlots={config.customColorSlots || ['', '', '', '', '']}
                   onChangeArgb={(nextArgb) => patch({ activeArgb: nextArgb })}
+                  onPreviewArgb={(nextArgb) => patchPreview({ activeArgb: nextArgb })}
+                  onCommitArgb={commitPreview}
                   onToggleSystemAccent={(enable) => patch({ useSystemAccent: enable })}
                   onSaveColorSlot={(hexRgb) => postToHost('save-color-slot', { hexRgb })}
                 />
@@ -262,7 +384,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     ['--pct' as string]: `${calcPercent(config.textShadowIntensity, 0, 1.5)}%`,
                   }}
                   value={config.textShadowIntensity}
-                  onChange={(e) => patch({ textShadowIntensity: Number(e.target.value) })}
+                  onChange={(e) => patchPreview({ textShadowIntensity: Number(e.target.value) })}
+                  onPointerUp={commitPreview}
+                  onKeyUp={commitPreview}
                 />
                 <div className="slider-ticks">
                   <span>无投影</span>
@@ -274,8 +398,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
             <section className="settings-card">
               <div className="settings-card-head">
-                <h4>窗口布局与置顶</h4>
-                <span className="settings-card-sub">控制桌面歌词停靠方式与交互锁定</span>
+                <h4>窗口布局与尺寸</h4>
+                <span className="settings-card-sub">
+                  全模式可调宽度（上限 50% 屏宽），停靠态高度自动适配任务栏
+                </span>
               </div>
 
               <div className="segmented-grid cols-3">
@@ -291,27 +417,97 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 ))}
               </div>
 
-              {config.layoutMode !== 'floating' && (
+              {config.layoutMode !== 'floating' ? (
                 <div className="slider-row">
                   <div className="slider-label">
-                    <span>停靠宽度占比</span>
+                    <span>窗口宽度（支持拖拽边缘调宽）</span>
                     <span className="slider-val-badge">
-                      {Math.round(config.dockWidthPercent)}%
+                      {clampedDockWidthPct}% · 上限 50%
                     </span>
                   </div>
                   <input
                     type="range"
                     min={18}
-                    max={35}
+                    max={50}
                     step={1}
                     style={{
-                      ['--pct' as string]: `${calcPercent(config.dockWidthPercent, 18, 35)}%`,
+                      ['--pct' as string]: `${calcPercent(clampedDockWidthPct, 18, 50)}%`,
                     }}
-                    value={config.dockWidthPercent}
-                    onChange={(e) => patch({ dockWidthPercent: Number(e.target.value) })}
+                    value={clampedDockWidthPct}
+                    onChange={(e) => patchPreview({ dockWidthPercent: Number(e.target.value) })}
+                    onPointerUp={commitPreview}
+                    onKeyUp={commitPreview}
                   />
+                  <div className="slider-ticks">
+                    <span>18%</span>
+                    <span>34%</span>
+                    <span>50% 屏宽上限</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="slider-row">
+                  <div className="slider-label">
+                    <span>窗口宽度（支持拖拽边缘调宽）</span>
+                    <span className="slider-val-badge">
+                      {clampedFloatingWidth}px · 上限 {maxWidthPx}px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={260}
+                    max={maxWidthPx}
+                    step={4}
+                    style={{
+                      ['--pct' as string]: `${calcPercent(clampedFloatingWidth, 260, maxWidthPx)}%`,
+                    }}
+                    value={clampedFloatingWidth}
+                    onChange={(e) => patchPreview({ floatingWidth: Number(e.target.value) })}
+                    onPointerUp={commitPreview}
+                    onKeyUp={commitPreview}
+                  />
+                  <div className="slider-ticks">
+                    <span>260px</span>
+                    <span>{Math.round((260 + maxWidthPx) / 2)}px</span>
+                    <span>{maxWidthPx}px (50%)</span>
+                  </div>
                 </div>
               )}
+
+              <div className={`slider-row ${config.layoutMode !== 'floating' ? 'is-disabled' : ''}`}>
+                <div className="slider-label">
+                  <span>窗口高度</span>
+                  <span className="slider-val-badge">
+                    {config.layoutMode === 'floating'
+                      ? `${clampedFloatingHeight}px`
+                      : windowMetrics.isTaskbarAutoHide
+                        ? '自动全高（任务栏隐藏）'
+                        : '自动适配任务栏'}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={240}
+                  max={maxHeightPx}
+                  step={4}
+                  disabled={config.layoutMode !== 'floating'}
+                  style={{
+                    ['--pct' as string]: `${
+                      config.layoutMode === 'floating'
+                        ? calcPercent(clampedFloatingHeight, 240, maxHeightPx)
+                        : 100
+                    }%`,
+                  }}
+                  value={config.layoutMode === 'floating' ? clampedFloatingHeight : maxHeightPx}
+                  onChange={(e) => patchPreview({ floatingHeight: Number(e.target.value) })}
+                  onPointerUp={commitPreview}
+                  onKeyUp={commitPreview}
+                />
+                {config.layoutMode !== 'floating' && (
+                  <div className="slider-disabled-hint">
+                    停靠模式下高度自动适配任务栏（仅自由浮动模式可手动调节高度）
+                  </div>
+                )}
+              </div>
 
               <div className="settings-rows">
                 <div className="setting-row">
@@ -418,7 +614,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     ['--pct' as string]: `${calcPercent(config.globalOffsetMs, -3000, 3000)}%`,
                   }}
                   value={config.globalOffsetMs}
-                  onChange={(e) => patch({ globalOffsetMs: Number(e.target.value) })}
+                  onChange={(e) => patchPreview({ globalOffsetMs: Number(e.target.value) })}
+                  onPointerUp={commitPreview}
+                  onKeyUp={commitPreview}
                 />
               </div>
 
@@ -551,7 +749,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     ['--pct' as string]: `${calcPercent(config.fontSize, 16, 40)}%`,
                   }}
                   value={config.fontSize}
-                  onChange={(e) => patch({ fontSize: Number(e.target.value) })}
+                  onChange={(e) => patchPreview({ fontSize: Number(e.target.value) })}
+                  onPointerUp={commitPreview}
+                  onKeyUp={commitPreview}
                 />
               </div>
 
@@ -692,7 +892,28 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <section className="settings-card">
               <div className="settings-card-head">
                 <h4>歌词检索与兜底</h4>
-                <span className="settings-card-sub">配置多源在线补充与离线日语罗马音</span>
+                <span className="settings-card-sub">配置默认优先音源、在线补充与离线日语罗马音</span>
+              </div>
+
+              <div className="source-selector-block">
+                <div className="setting-meta">
+                  <div className="setting-title">默认歌词来源</div>
+                  <div className="setting-desc">
+                    切歌时优先采用所选来源，未命中再自动按兜底顺序补齐（切换后立即重拉当前歌曲）
+                  </div>
+                </div>
+                <div className="segmented-grid cols-5">
+                  {DEFAULT_SOURCE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`seg-btn ${(config.defaultLyricsSource || 'apple-api') === opt.id ? 'active' : ''}`}
+                      onClick={() => patch({ defaultLyricsSource: opt.id })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="settings-rows">
@@ -844,7 +1065,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <div className="about-brand-title-line">
                       <h4>Apple Music 桌面歌词</h4>
                       <span className="about-version-pill" data-testid="app-version-pill">
-                        v{appMeta.version || updateState.currentVersion || '1.5.0'}
+                        v{appMeta.version || updateState.currentVersion || '1.6.0'}
                       </span>
                     </div>
                     <span className="settings-card-sub">
@@ -854,6 +1075,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
 
                 <div className="btn-row">
+                  <button
+                    type="button"
+                    className="mini-action"
+                    data-action="open-changelog"
+                    onClick={() => setChangelogOpen(true)}
+                  >
+                    <FileText size={13} /> 更新内容
+                  </button>
                   <button
                     type="button"
                     className="mini-action"
@@ -1036,7 +1265,118 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
             </section>
 
-            {/* Card 3: Disclaimer (strictly verbatim per v1.5 Section 2.5.1) */}
+            {/* Card 3: Open Source License & Acknowledgements */}
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h4>开源协议与致谢</h4>
+                <span className="settings-card-sub">
+                  仅合规引用 MIT / Apache-2.0 / CC0 许可依赖
+                </span>
+              </div>
+              <p className="about-license-lead">
+                本项目采用{' '}
+                <button
+                  type="button"
+                  className="about-inline-link"
+                  onClick={() =>
+                    openExternal(
+                      'https://github.com/SANAE518/apple-music-desktop-lyrics/blob/main/LICENSE'
+                    )
+                  }
+                >
+                  MIT License <ExternalLink size={11} />
+                </button>{' '}
+                开源发布，感谢以下优秀开源项目与社区参考：
+              </p>
+              <ul className="about-ack-list">
+                <li className="about-ack-item">
+                  <div className="about-ack-links">
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() =>
+                        openExternal('https://github.com/amll-dev/applemusic-like-lyrics')
+                      }
+                    >
+                      amll-dev/applemusic-like-lyrics <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  <span className="about-ack-desc">
+                    Apple Music 风格逐字歌词渲染与弹簧排版核心
+                  </span>
+                </li>
+                <li className="about-ack-item">
+                  <div className="about-ack-links">
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() => openExternal('https://github.com/amll-dev/amll-ttml-db')}
+                    >
+                      amll-dev/amll-ttml-db <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  <span className="about-ack-desc">
+                    社区维护的高质量 TTML 逐字歌词、译文与音译库 (CC0 1.0)
+                  </span>
+                </li>
+                <li className="about-ack-item">
+                  <div className="about-ack-links">
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() => openExternal('https://github.com/hexenq/kuroshiro')}
+                    >
+                      kuroshiro <ExternalLink size={11} />
+                    </button>
+                    <span className="about-ack-sep">&amp;</span>
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() => openExternal('https://github.com/takuyaa/kuromoji.js')}
+                    >
+                      kuromoji.js <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  <span className="about-ack-desc">
+                    离线日语假名与 Hepburn 罗马音注音引擎
+                  </span>
+                </li>
+                <li className="about-ack-item">
+                  <div className="about-ack-links">
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() =>
+                        openExternal('https://github.com/ElliottZhao666666/AM-Desktop-Lyrics')
+                      }
+                    >
+                      ElliottZhao666666/AM-Desktop-Lyrics <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  <span className="about-ack-desc">
+                    Windows 版 Apple Music 歌词接口与 SMTC 同步方案参考
+                  </span>
+                </li>
+                <li className="about-ack-item">
+                  <div className="about-ack-links">
+                    <button
+                      type="button"
+                      className="about-inline-link"
+                      onClick={() =>
+                        openExternal('https://github.com/WXRIW/Lyricify-Lyrics-Helper')
+                      }
+                    >
+                      WXRIW/Lyricify-Lyrics-Helper <ExternalLink size={11} />
+                    </button>
+                  </div>
+                  <span className="about-ack-desc">
+                    多平台歌词检索与译文合并思路参考
+                  </span>
+                </li>
+              </ul>
+            </section>
+
+            {/* Card 4: Disclaimer (strictly verbatim per v1.5 Section 2.5.1) */}
             <section className="settings-card">
               <div className="settings-card-head">
                 <h4>免责申明</h4>
@@ -1048,6 +1388,85 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </>
         )}
       </div>
+
+      {/* v1.6 New #1: Changelog / What's New Modal */}
+      {changelogOpen && (
+        <div
+          className="confirm-overlay"
+          onMouseDown={(e) => e.target === e.currentTarget && setChangelogOpen(false)}
+        >
+          <div className="confirm-card settings-dialog-card changelog-modal-card" role="dialog" aria-label="更新内容">
+            <div className="changelog-modal-head">
+              <div className="confirm-title">
+                <FileText size={16} /> 更新内容（当前 v{appMeta.version || '1.6.0'}）
+              </div>
+              <button
+                type="button"
+                className="crash-modal-close"
+                aria-label="关闭"
+                onClick={() => setChangelogOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="changelog-modal-body">
+              {updateState.status === 'available' && updateState.latestVersion && updateState.releaseNotes && (
+                <div className="changelog-online-banner">
+                  <div className="changelog-online-title">
+                    GitHub 最新版本 v{updateState.latestVersion} 发布说明
+                  </div>
+                  <div className="changelog-online-notes">{updateState.releaseNotes}</div>
+                </div>
+              )}
+
+              {changelogEntries.length > 0 ? (
+                changelogEntries.map((entry) => (
+                  <div key={entry.title} className="changelog-version-block">
+                    <h5 className="changelog-version-title">{entry.title}</h5>
+                    {entry.summary && <p className="changelog-version-summary">{entry.summary}</p>}
+                    {entry.groups.map((grp) => (
+                      <div key={grp.heading} className="changelog-group">
+                        <div className="changelog-group-title">{grp.heading}</div>
+                        <ul className="changelog-list">
+                          {grp.items.map((item, idx) => (
+                            <li key={idx}>{renderInlineMarkdown(item)}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                ))
+              ) : (
+                <p className="confirm-text">
+                  暂无本地更新日志，可点击下方按钮前往 GitHub 查看完整发布说明。
+                </p>
+              )}
+            </div>
+
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="mini-action"
+                onClick={() =>
+                  openExternal(
+                    `${appMeta.repoUrl || 'https://github.com/SANAE518/apple-music-desktop-lyrics'}/releases`
+                  )
+                }
+              >
+                <ExternalLink size={13} /> 在 GitHub 查看完整发布页
+              </button>
+              <button
+                type="button"
+                className="mini-action primary"
+                onClick={() => setChangelogOpen(false)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Secondary Confirmation Dialogs */}
       {confirmMode === 'clear-cache' && (

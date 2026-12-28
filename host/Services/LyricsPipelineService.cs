@@ -298,9 +298,10 @@ public sealed class LyricsPipelineService
             ? _online.FetchAmllTtmlAsync("am-lyrics", instantCatalogId, playback.SongKey, ct)
             : Task.FromResult<LyricDocumentDto?>(null);
 
+        string prefSrc = _configStore.Current.DefaultLyricsSource ?? "apple-api";
         var ncmSearchTask = _online.SearchNetEaseAsync(query, playback.DurationMs, ct);
         var qqSearchTask = _online.SearchQQMusicAsync(query, playback.DurationMs, ct);
-        var lrcLibTask = primaryDoc is null
+        var lrcLibTask = (primaryDoc is null || string.Equals(prefSrc, "lrclib", StringComparison.OrdinalIgnoreCase))
             ? _online.SearchLrcLibAsync(playback.Title, playback.Artist, playback.DurationMs, ct)
             : Task.FromResult(new List<LyricSearchCandidate>());
 
@@ -336,15 +337,25 @@ public sealed class LyricsPipelineService
         }
 
         LyricSearchCandidate? bestLrcLib = null;
-        if (primaryDoc is null && ncmDoc is null && qqDoc is null)
+        if ((primaryDoc is null && ncmDoc is null && qqDoc is null)
+            || string.Equals(prefSrc, "lrclib", StringComparison.OrdinalIgnoreCase))
         {
             var lrcList = await lrcLibTask;
             bestLrcLib = OnlineLyricsService.PickBestCandidate(lrcList, playback.Title, playback.Artist, playback.DurationMs);
         }
 
-        if (primaryDoc is null || primaryDoc.Lines.Count == 0)
+        if (primaryDoc is null || primaryDoc.Lines.Count == 0
+            || prefSrc is ("netease" or "qq" or "lrclib"))
         {
-            primaryDoc = ChooseBestFallbackPrimary(ncmDoc, qqDoc, bestLrcLib, playback.SongKey);
+            var fallbackCand = ChooseBestFallbackPrimary(ncmDoc, qqDoc, bestLrcLib, playback.SongKey);
+            if (fallbackCand is { Lines.Count: > 0 })
+            {
+                FinalizeDoc(fallbackCand);
+                if (primaryDoc is null || ScoreDocQuality(fallbackCand) > ScoreDocQuality(primaryDoc))
+                {
+                    primaryDoc = UpgradePrimaryPreservingAux(fallbackCand, primaryDoc);
+                }
+            }
         }
 
         if (primaryDoc is { Lines.Count: > 0 })
@@ -446,15 +457,12 @@ public sealed class LyricsPipelineService
         if (amllDoc is { Lines.Count: > 0 })
         {
             FinalizeDoc(amllDoc);
+            if (primaryDoc is not null) FinalizeDoc(primaryDoc);
             if (primaryDoc is null || primaryDoc.Lines.Count == 0)
             {
                 primaryDoc = amllDoc;
             }
-            else if (!primaryDoc.HasWordTiming && amllDoc.HasWordTiming)
-            {
-                primaryDoc = UpgradePrimaryPreservingAux(amllDoc, primaryDoc);
-            }
-            else if (primaryDoc.PrimarySource == "apple-cache" && amllDoc.HasWordTiming && amllDoc.HasRomaji && !primaryDoc.HasRomaji)
+            else if (ScoreDocQuality(amllDoc) > ScoreDocQuality(primaryDoc))
             {
                 primaryDoc = UpgradePrimaryPreservingAux(amllDoc, primaryDoc);
             }
@@ -667,15 +675,25 @@ public sealed class LyricsPipelineService
         LyricSearchCandidate? lrcLibCandidate,
         string songKey)
     {
+        string pref = _configStore.Current.DefaultLyricsSource ?? "apple-api";
+        var lrcDoc = lrcLibCandidate?.ExtraPayload is not null
+            ? _online.ParseLrcLibPayload(lrcLibCandidate.ExtraPayload, songKey)
+            : null;
+
+        if (string.Equals(pref, "qq", StringComparison.OrdinalIgnoreCase) && qqDoc is { Lines.Count: > 0 })
+            return qqDoc;
+        if (string.Equals(pref, "netease", StringComparison.OrdinalIgnoreCase) && ncmDoc is { Lines.Count: > 0 })
+            return ncmDoc;
+        if (string.Equals(pref, "lrclib", StringComparison.OrdinalIgnoreCase) && lrcDoc is { Lines.Count: > 0 })
+            return lrcDoc;
+
         if (ncmDoc is { Lines.Count: > 0 } && (ncmDoc.HasWordTiming || ncmDoc.HasTranslation || qqDoc is null))
             return ncmDoc;
         if (qqDoc is { Lines.Count: > 0 })
             return qqDoc;
         if (ncmDoc is { Lines.Count: > 0 })
             return ncmDoc;
-        if (lrcLibCandidate?.ExtraPayload is not null)
-            return _online.ParseLrcLibPayload(lrcLibCandidate.ExtraPayload, songKey);
-        return null;
+        return lrcDoc;
     }
 
     private static void MergeDocAuxOntoPrimary(LyricDocumentDto primary, LyricDocumentDto secondary, string secSource)
@@ -707,12 +725,12 @@ public sealed class LyricsPipelineService
         }
     }
 
-    private static int ScoreDocQuality(LyricDocumentDto? doc)
+    private int ScoreDocQuality(LyricDocumentDto? doc)
     {
         if (doc is null || doc.Lines.Count == 0) return 0;
         int score = doc.PrimarySource switch
         {
-            "apple-api" => 40,
+            "apple-api" => 44,
             "amll-db" => 38,
             "apple-cache" => 30,
             "netease" => 20,
@@ -724,6 +742,17 @@ public sealed class LyricsPipelineService
         if (doc.HasRomaji) score += 30;
         if (doc.HasTranslation) score += 20;
         if (doc.Lines.Any(l => l.IsBG)) score += 10;
+
+        string pref = _configStore.Current.DefaultLyricsSource ?? "apple-api";
+        if (string.Equals(pref, "apple-api", StringComparison.OrdinalIgnoreCase))
+        {
+            // When default is Apple Music official: strictly favor Apple official word-by-word TTML
+            if (doc.PrimarySource == "apple-api" && doc.HasWordTiming) score += 40;
+        }
+        else if (string.Equals(doc.PrimarySource, pref, StringComparison.OrdinalIgnoreCase))
+        {
+            score += 160;
+        }
         return score;
     }
 

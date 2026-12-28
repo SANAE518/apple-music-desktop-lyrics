@@ -46,8 +46,45 @@ public static partial class AppLogger
         get
         {
             var ver = Assembly.GetExecutingAssembly().GetName().Version;
-            return ver is not null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.5.0";
+            return ver is not null ? $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}" : "1.6.0";
         }
+    }
+
+    public static string ReadEmbeddedChangelog()
+    {
+        try
+        {
+            var asm = Assembly.GetExecutingAssembly();
+            using var stream = asm.GetManifestResourceStream("AppleMusicLyrics.CHANGELOG.md");
+            if (stream is not null)
+            {
+                using var sr = new StreamReader(stream, System.Text.Encoding.UTF8);
+                var txt = sr.ReadToEnd();
+                if (!string.IsNullOrWhiteSpace(txt)) return txt;
+            }
+        }
+        catch { }
+
+        try
+        {
+            string[] candidates =
+            [
+                Path.Combine(AppContext.BaseDirectory, "CHANGELOG.md"),
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "CHANGELOG.md")),
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "CHANGELOG.md"))
+            ];
+            foreach (var p in candidates)
+            {
+                if (File.Exists(p))
+                {
+                    var txt = File.ReadAllText(p, System.Text.Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(txt)) return txt;
+                }
+            }
+        }
+        catch { }
+
+        return string.Empty;
     }
 
     /// <summary>

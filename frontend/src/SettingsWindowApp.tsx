@@ -19,6 +19,7 @@ import {
   type CrashReportInfo,
   type PlaybackSnapshot,
   type UpdateStateInfo,
+  type WindowMetricsInfo,
 } from './types';
 import { postToHost, subscribeHostMessages } from './bridge';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -40,16 +41,27 @@ const NAV_TABS: {
 const RESIZE_EDGES = ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'] as const;
 
 const DEFAULT_META: AppMetaInfo = {
-  version: '1.5.0',
+  version: '1.6.0',
   repoUrl: 'https://github.com/SANAE518/apple-music-desktop-lyrics',
   logsDir: '',
+  changelogMarkdown: '',
 };
 
 const DEFAULT_UPDATE_STATE: UpdateStateInfo = {
   status: 'idle',
-  currentVersion: '1.5.0',
+  currentVersion: '1.6.0',
   progressPercent: 0,
-  message: '当前版本 v1.5.0',
+  message: '当前版本 v1.6.0',
+};
+
+const DEFAULT_WINDOW_METRICS: WindowMetricsInfo = {
+  monitorWidthPx: 1920,
+  monitorHeightPx: 1080,
+  maxWidthPx: 960,
+  maxHeightPx: 1080,
+  currentWidthPx: 460,
+  currentHeightPx: 820,
+  isTaskbarAutoHide: false,
 };
 
 /**
@@ -64,6 +76,7 @@ export const SettingsWindowApp: React.FC = () => {
   const [cacheStats, setCacheStats] = useState<CacheStats>({ cacheBytes: 0, backupCount: 0 });
   const [autoCalStatus, setAutoCalStatus] = useState<AutoCalibrationStatus | null>(null);
   const [appMeta, setAppMeta] = useState<AppMetaInfo>(DEFAULT_META);
+  const [windowMetrics, setWindowMetrics] = useState<WindowMetricsInfo>(DEFAULT_WINDOW_METRICS);
   const [updateState, setUpdateState] = useState<UpdateStateInfo>(DEFAULT_UPDATE_STATE);
   const [pendingCrash, setPendingCrash] = useState<CrashReportInfo | null>(null);
   const [maximized, setMaximized] = useState(false);
@@ -93,6 +106,9 @@ export const SettingsWindowApp: React.FC = () => {
           break;
         case 'app-meta':
           if (msg.payload) setAppMeta(msg.payload);
+          break;
+        case 'window-metrics':
+          if (msg.payload) setWindowMetrics(msg.payload);
           break;
         case 'update-state':
           if (msg.payload) setUpdateState(msg.payload);
@@ -268,6 +284,7 @@ export const SettingsWindowApp: React.FC = () => {
           cacheStats={cacheStats}
           autoCalStatus={autoCalStatus}
           appMeta={appMeta}
+          windowMetrics={windowMetrics}
           updateState={updateState}
           onNotify={showToast}
         />

@@ -46,9 +46,17 @@ export const App: React.FC = () => {
   // Global JS runtime error & unhandled promise rejection sanitized crash logger (Section 2.7 / Req #6)
   useEffect(() => {
     const onError = (ev: ErrorEvent) => {
+      const msg = ev.message || '';
+      // Ignore benign Chromium ResizeObserver loop notifications (never real crashes)
+      if (
+        msg.includes('ResizeObserver loop completed') ||
+        msg.includes('ResizeObserver loop limit exceeded')
+      ) {
+        return;
+      }
       postToHost('report-frontend-crash', {
         source: 'window.error',
-        message: `${ev.message} @ ${ev.filename}:${ev.lineno}:${ev.colno}`,
+        message: `${msg} @ ${ev.filename}:${ev.lineno}:${ev.colno}`,
       });
     };
     const onRejection = (ev: PromiseRejectionEvent) => {
@@ -74,6 +82,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (config.clickThrough && dragMode) setDragMode(false);
   }, [config.clickThrough, dragMode]);
+
+  // v1.6 (P0 #3 Dual Insurance): Temporarily suspend OS-level click-through whenever any interactive modal
+  // is mounted inside the main window, and restore the user's click-through state immediately upon dismissal.
+  useEffect(() => {
+    postToHost('set-modal-active', { active: searchOpen || Boolean(pendingCrash) });
+    return () => {
+      postToHost('set-modal-active', { active: false });
+    };
+  }, [searchOpen, pendingCrash]);
 
   useEffect(() => {
     const unsub = subscribeHostMessages((msg) => {
@@ -227,11 +244,12 @@ export const App: React.FC = () => {
         border = '1px solid rgba(255, 255, 255, 0.1)';
         break;
       case 'blur': {
-        // DWM composites the real-time translucent blur; CSS layer scales smoothly with blurStrength
-        const baseAlpha = Math.min(0.18, a * 0.25);
-        if (blurStrength <= 4) {
-          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.05, a * 0.08)})`;
+        // P0 #1: At 0% blurStrength, DWM blur is completely unloaded (ACCENT_DISABLED / DWMSBT_NONE).
+        // Frontend renders ONLY a clean single-layer rgba tint with backdropFilter: 'none' (zero milky veil!).
+        if (blurStrength <= 0) {
+          background = `rgba(${r}, ${g}, ${b}, ${Math.min(0.45, a)})`;
         } else {
+          const baseAlpha = Math.min(0.18, a * 0.25);
           const factor =
             blurStrength <= 50
               ? 0.30 + (blurStrength / 50) * 0.70
@@ -253,13 +271,21 @@ export const App: React.FC = () => {
       background,
       border,
       borderRadius: '0px',
+      backdropFilter: 'none',
+      WebkitBackdropFilter: 'none',
       ['--accent-color' as string]: accentColor,
       ['--blur-strength' as string]: String(blurStrength),
     };
   }, [config]);
 
   const showChrome = !config.clickThrough && (hovered || dragMode || searchOpen);
-  const canResizeFloating = !config.clickThrough && config.layoutMode === 'floating' && !searchOpen;
+  // v1.6 (P0 #6): Enable edge width resize in ALL unlocked modes (dock-left: 'e', dock-right: 'w', floating: all 8 edges)
+  const activeResizeEdges: readonly string[] = useMemo(() => {
+    if (config.clickThrough || searchOpen) return [];
+    if (config.layoutMode === 'dock-left') return ['e'];
+    if (config.layoutMode === 'dock-right') return ['w'];
+    return RESIZE_EDGES;
+  }, [config.clickThrough, config.layoutMode, searchOpen]);
 
   return (
     <div
@@ -272,9 +298,8 @@ export const App: React.FC = () => {
     >
       <LiquidGlassDefs />
 
-      {/* 8-direction resize handles in floating unlocked mode (4 edges + 4 corners) */}
-      {canResizeFloating &&
-        RESIZE_EDGES.map((edge) => (
+      {/* Resize handles: 8 edges in floating mode, inner vertical edge in dock-left / dock-right modes */}
+      {activeResizeEdges.map((edge) => (
           <div
             key={edge}
             className={`resize-handle resize-${edge}`}

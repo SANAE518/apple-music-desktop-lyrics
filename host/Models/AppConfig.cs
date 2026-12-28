@@ -2,7 +2,7 @@ namespace AppleMusicLyrics.Models;
 
 public sealed class AppConfig
 {
-    public int ConfigVersion { get; set; } = 6;
+    public int ConfigVersion { get; set; } = 7;
 
     // Layout: "dock-left" | "dock-right" | "floating"
     public string LayoutMode { get; set; } = "dock-right";
@@ -10,8 +10,11 @@ public sealed class AppConfig
     // Auto-computed side of current monitor ("left" | "right") for mirrored main/sub lyric alignment
     public string ScreenSide { get; set; } = "right";
 
-    // Dock width as percentage of monitor width (18 - 35, default 24)
+    // Dock width as percentage of monitor width (18 - 50, hard cap 50%, default 24)
     public double DockWidthPercent { get; set; } = 24.0;
+
+    // Default preferred lyrics source: "apple-api" | "amll-db" | "netease" | "qq" | "lrclib"
+    public string DefaultLyricsSource { get; set; } = "apple-api";
 
     // Floating window geometry & monitor/DPI memory (min 260x240)
     public int FloatingX { get; set; } = 100;

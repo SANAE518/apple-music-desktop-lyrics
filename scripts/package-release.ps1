@@ -78,15 +78,15 @@ if (-not $SkipSign) {
 
 Copy-Item -Path $exePath -Destination $rootExePath -Force
 
-# Generate GitHub Releases latest.json manifest for v1.5 auto-update loop
+# Generate GitHub Releases latest.json manifest for auto-update loop
 $csprojXml = [xml](Get-Content (Join-Path $hostDir 'AppleMusicLyrics.csproj'))
 $appVer = ($csprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
-if (-not $appVer) { $appVer = '1.5.0' }
+if (-not $appVer) { $appVer = '1.6.0' }
 $finalHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $downloadUrl = "https://github.com/SANAE518/apple-music-desktop-lyrics/releases/download/v$appVer/AppleMusicLyrics.exe"
 $manifestObj = [ordered]@{
     version      = $appVer
-    notes        = "Apple Music 桌面歌词 v$appVer 更新发布"
+    notes        = "1.6 更新 (v$appVer)：模糊 0% 清透卸载、背景切换与滑块防卡顿、无穿透运行异常弹窗、WinRT 终结器闪退根治、任务栏自动隐藏自适应、全模式 50% 调宽、置顶层级修复与更新内容查看"
     pub_date     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     url          = $downloadUrl
     sha256       = $finalHash

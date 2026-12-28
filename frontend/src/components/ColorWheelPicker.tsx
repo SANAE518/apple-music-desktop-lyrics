@@ -10,6 +10,8 @@ interface ColorWheelPickerProps {
   systemAccentHex: string;
   customColorSlots: string[];
   onChangeArgb: (nextArgb: string) => void;
+  onPreviewArgb?: (nextArgb: string) => void;
+  onCommitArgb?: () => void;
   onToggleSystemAccent: (enable: boolean) => void;
   onSaveColorSlot: (hexRgb: string) => void;
 }
@@ -65,9 +67,15 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
   systemAccentHex,
   customColorSlots,
   onChangeArgb,
+  onPreviewArgb,
+  onCommitArgb,
   onToggleSystemAccent,
   onSaveColorSlot,
 }) => {
+  const emitLiveArgb = (nextArgb: string) => {
+    if (onPreviewArgb) onPreviewArgb(nextArgb);
+    else onChangeArgb(nextArgb);
+  };
   const { r, g, b, hexRgb, alpha255 } = argbHexToRgba(activeArgb);
   const hsv = rgbToHsv(r, g, b);
 
@@ -142,7 +150,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
     const nextRgb = hsvToRgb(angle, sat, nextV);
     const nextHex = rgbToHex(nextRgb.r, nextRgb.g, nextRgb.b);
     if (useSystemAccent) onToggleSystemAccent(false);
-    onChangeArgb(rgbaToArgbHex(nextHex, backdropStyle === 'opaque' ? 255 : alpha255));
+    emitLiveArgb(rgbaToArgbHex(nextHex, backdropStyle === 'opaque' ? 255 : alpha255));
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -163,6 +171,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
     } catch {
       // Ignore
     }
+    onCommitArgb?.();
   };
 
   const handleHexChange = (raw: string) => {
@@ -181,7 +190,7 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
     const nextRgb = hsvToRgb(hsv.h, hsv.s, Math.max(0, Math.min(1, vPct / 100)));
     const nextHex = rgbToHex(nextRgb.r, nextRgb.g, nextRgb.b);
     if (useSystemAccent) onToggleSystemAccent(false);
-    onChangeArgb(rgbaToArgbHex(nextHex, backdropStyle === 'opaque' ? 255 : alpha255));
+    emitLiveArgb(rgbaToArgbHex(nextHex, backdropStyle === 'opaque' ? 255 : alpha255));
   };
 
   // Compute thumb coordinates on wheel
@@ -267,6 +276,8 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
               style={{ ['--pct' as string]: `${Math.round(hsv.v * 100)}%` }}
               value={Math.round(hsv.v * 100)}
               onChange={(e) => handleBrightnessChange(Number(e.target.value))}
+              onPointerUp={() => onCommitArgb?.()}
+              onKeyUp={() => onCommitArgb?.()}
             />
           </div>
 
@@ -284,7 +295,9 @@ export const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
                   ['--pct' as string]: `${Math.round(((Math.min(240, Math.max(6, alpha255)) - 6) / 234) * 100)}%`,
                 }}
                 value={alpha255}
-                onChange={(e) => onChangeArgb(rgbaToArgbHex(hexRgb, Number(e.target.value)))}
+                onChange={(e) => emitLiveArgb(rgbaToArgbHex(hexRgb, Number(e.target.value)))}
+                onPointerUp={() => onCommitArgb?.()}
+                onKeyUp={() => onCommitArgb?.()}
               />
             </div>
           )}

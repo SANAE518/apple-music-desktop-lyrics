@@ -5,11 +5,14 @@ export type FrameRateMode = 60 | 120;
 export type ScreenSide = 'left' | 'right';
 export type TextAlignMode = 'auto' | 'left' | 'center' | 'right';
 
+export type DefaultLyricsSource = 'apple-api' | 'amll-db' | 'netease' | 'qq' | 'lrclib';
+
 export interface AppConfig {
   configVersion?: number;
   layoutMode: LayoutMode;
   screenSide?: ScreenSide;
   dockWidthPercent: number;
+  defaultLyricsSource?: DefaultLyricsSource;
   floatingX: number;
   floatingY: number;
   floatingWidth: number;
@@ -64,6 +67,17 @@ export interface AppMetaInfo {
   version: string;
   repoUrl: string;
   logsDir: string;
+  changelogMarkdown?: string;
+}
+
+export interface WindowMetricsInfo {
+  monitorWidthPx: number;
+  monitorHeightPx: number;
+  maxWidthPx: number;
+  maxHeightPx: number;
+  currentWidthPx: number;
+  currentHeightPx: number;
+  isTaskbarAutoHide: boolean;
 }
 
 export interface UpdateStateInfo {
@@ -173,10 +187,11 @@ export interface LyricSearchCandidate {
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  configVersion: 6,
+  configVersion: 7,
   layoutMode: 'dock-right',
   screenSide: 'right',
   dockWidthPercent: 24,
+  defaultLyricsSource: 'apple-api',
   floatingX: 100,
   floatingY: 80,
   floatingWidth: 460,

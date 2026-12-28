@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using AppleMusicLyrics.Models;
 using AppleMusicLyrics.Native;
@@ -39,8 +40,14 @@ public sealed class LyricsHostForm : Form
     private readonly WebView2 _webView;
     private readonly TaskCompletionSource<bool> _lyricsReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly System.Windows.Forms.Timer _saveBoundsDebounce;
+    private readonly System.Windows.Forms.Timer _configSaveDebounce;
+    private readonly System.Windows.Forms.Timer _dwmThrottleTimer;
+    private readonly System.Windows.Forms.Timer _taskbarWatchTimer;
     private readonly System.Windows.Forms.Timer _slideTimer;
     private readonly System.Diagnostics.Stopwatch _slideWatch = new();
+    private DateTime _lastDwmApplyUtc = DateTime.MinValue;
+    private bool _pendingDwmApply;
+    private Win32Interop.MonitorDockMetrics _lastMonitorMetrics;
     private Rectangle _slideStartRect;
     private Rectangle _slideTargetRect;
     private int _slideMonCenterX;
@@ -52,8 +59,10 @@ public sealed class LyricsHostForm : Form
     private string? _devUrl;
     private SettingsWindowForm? _settingsWindow;
     private AppleMusicLoginForm? _appleLoginWindow;
+    private CrashReportWindowForm? _crashWindow;
     private SplashScreenForm? _splashForm;
     private bool _splashFinished;
+    private bool _mainWindowModalActive;
 
     private bool _webReady;
     private bool _applyingLayout;
@@ -115,6 +124,30 @@ public sealed class LyricsHostForm : Form
             SaveFloatingGeometry();
         };
 
+        // v1.6 (P0 #2): Debounced disk persistence (350ms) so dragging sliders never blocks UI with disk I/O
+        _configSaveDebounce = new System.Windows.Forms.Timer { Interval = 350 };
+        _configSaveDebounce.Tick += (_, _) =>
+        {
+            _configSaveDebounce.Stop();
+            if (!_cleanedUp && !IsDisposed) _configStore.Save();
+        };
+
+        // v1.6 (P0 #2): 100ms DWM throttle timer for smooth live slider previews without stutter
+        _dwmThrottleTimer = new System.Windows.Forms.Timer { Interval = 100 };
+        _dwmThrottleTimer.Tick += (_, _) =>
+        {
+            _dwmThrottleTimer.Stop();
+            if (_pendingDwmApply && !_cleanedUp && !IsDisposed)
+            {
+                _pendingDwmApply = false;
+                ApplyBackdropAndCornersImmediate(forceReapply: false);
+            }
+        };
+
+        // v1.6 (P0 #5): 1.5s lightweight taskbar auto-hide / work-area watchdog fallback
+        _taskbarWatchTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+        _taskbarWatchTimer.Tick += OnTaskbarWatchTick;
+
         _slideTimer = new System.Windows.Forms.Timer { Interval = 8 };
         _slideTimer.Tick += OnSlideAnimationTick;
 
@@ -135,7 +168,10 @@ public sealed class LyricsHostForm : Form
         SizeChanged += (_, _) =>
         {
             ScheduleSaveFloatingGeometry();
-            if (IsHandleCreated && !_applyingLayout) ApplyBackdropAndCorners();
+            if (IsHandleCreated && !_applyingLayout)
+            {
+                PushWindowMetricsToFrontend();
+            }
         };
         FormClosing += OnFormClosing;
     }
@@ -226,12 +262,14 @@ public sealed class LyricsHostForm : Form
             {
                 var revealSnap = await _smtc.ForceRefreshAsync();
                 Opacity = 1.0;
-                ApplyBackdropAndCorners();
-                Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
-                Win32Interop.SetClickThrough(Handle, _configStore.Current.ClickThrough);
+                ApplyBackdropAndCornersImmediate(forceReapply: true);
+                SyncTopMostAndChildZOrder();
+                ApplyEffectiveClickThrough();
+                _taskbarWatchTimer.Start();
 
                 // Sync freshest SMTC timestamp + resolved lyrics right at reveal, then force frontend re-measure & 50% snap
                 PostToAllFrontends("playback", revealSnap);
+                PushWindowMetricsToFrontend();
                 if (_currentLyrics is { Lines.Count: > 0 }
                     && revealSnap.HasSession
                     && (string.IsNullOrWhiteSpace(revealSnap.SongKey)
@@ -267,11 +305,12 @@ public sealed class LyricsHostForm : Form
                     catch { }
                 });
 
-                // v1.5 Check if previous session ended with a backend crash report
+                // v1.6 (P0 #3): Open pending crash report in a dedicated non-click-through TopMost window
+                // so buttons remain 100% clickable even when the main lyrics overlay is click-through locked!
                 var pendingCrash = AppLogger.TryReadPendingCrashReport();
                 if (pendingCrash is not null)
                 {
-                    PostToAllFrontends("pending-crash-report", pendingCrash);
+                    ShowCrashReportWindow(pendingCrash);
                 }
 
                 // v1.5 Silent auto-update check ~4.5s after entering main view (never blocks startup)
@@ -317,8 +356,8 @@ public sealed class LyricsHostForm : Form
         try
         {
             ApplyBackdropAndCorners();
-            Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
-            Win32Interop.SetClickThrough(Handle, _configStore.Current.ClickThrough);
+            SyncTopMostAndChildZOrder();
+            ApplyEffectiveClickThrough();
         }
         catch (Exception ex)
         {
@@ -493,9 +532,10 @@ public sealed class LyricsHostForm : Form
             return;
         }
 
+        bool topMost = _configStore.Current.AlwaysOnTop;
         if (_settingsWindow is not null && !_settingsWindow.IsDisposed)
         {
-            _settingsWindow.BringToForeground();
+            _settingsWindow.BringToForeground(Handle, topMost);
             PushFullStateToSettingsWindow();
             return;
         }
@@ -507,9 +547,51 @@ public sealed class LyricsHostForm : Form
                 BeginInvoke(async () => await HandleWebMessageJsonAsync(json));
         };
         _settingsWindow.SettingsWebReady += PushFullStateToSettingsWindow;
+        _settingsWindow.Shown += (_, _) => _settingsWindow?.SyncZOrderAbove(Handle, _configStore.Current.AlwaysOnTop);
+        _settingsWindow.Activated += (_, _) => _settingsWindow?.SyncZOrderAbove(Handle, _configStore.Current.AlwaysOnTop);
         _settingsWindow.FormClosed += (_, _) => _settingsWindow = null;
         _settingsWindow.Show();
-        _settingsWindow.BringToForeground();
+        _settingsWindow.BringToForeground(Handle, topMost);
+    }
+
+    private void ShowCrashReportWindow(CrashReportInfo report)
+    {
+        if (IsDisposed || _cleanedUp) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => ShowCrashReportWindow(report));
+            return;
+        }
+
+        try
+        {
+            if (_crashWindow is { IsDisposed: false })
+            {
+                _crashWindow.Close();
+                _crashWindow.Dispose();
+                _crashWindow = null;
+            }
+
+            bool topMost = _configStore.Current.AlwaysOnTop;
+            _crashWindow = new CrashReportWindowForm(report, topMost);
+            _crashWindow.Shown += (_, _) =>
+            {
+                if (_crashWindow is { IsDisposed: false, IsHandleCreated: true })
+                    Win32Interop.EnforceWindowAbove(_crashWindow.Handle, Handle, _configStore.Current.AlwaysOnTop, activate: true);
+            };
+            _crashWindow.Dismissed += () => PostToAllFrontends("pending-crash-report", null);
+            _crashWindow.FormClosed += (_, _) => _crashWindow = null;
+            _crashWindow.Show();
+            if (_crashWindow.IsHandleCreated)
+                Win32Interop.EnforceWindowAbove(_crashWindow.Handle, Handle, topMost, activate: true);
+            _crashWindow.BringToFront();
+            _crashWindow.Activate();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log($"ShowCrashReportWindow fallback: {ex.Message}");
+            PostToAllFrontends("pending-crash-report", report);
+        }
     }
 
     private void PushFullStateToSettingsWindow()
@@ -535,10 +617,12 @@ public sealed class LyricsHostForm : Form
                 {
                     version = AppLogger.AppVersion,
                     repoUrl = UpdateService.RepoUrl,
-                    logsDir = AppLogger.LogsDirectory
+                    logsDir = AppLogger.LogsDirectory,
+                    changelogMarkdown = AppLogger.ReadEmbeddedChangelog()
                 }
             }, JsonOpts));
             _settingsWindow.PostJson(JsonSerializer.Serialize(new { type = "update-state", payload = _updateService.LastResult }, JsonOpts));
+            PushWindowMetricsToFrontend();
             var pendingCrash = AppLogger.TryReadPendingCrashReport();
             if (pendingCrash is not null)
             {
@@ -557,9 +641,10 @@ public sealed class LyricsHostForm : Form
             return;
         }
 
+        bool topMost = _configStore.Current.AlwaysOnTop;
         if (_appleLoginWindow is not null && !_appleLoginWindow.IsDisposed)
         {
-            _appleLoginWindow.BringToForeground();
+            _appleLoginWindow.BringToForeground(Handle, topMost);
             return;
         }
 
@@ -567,6 +652,8 @@ public sealed class LyricsHostForm : Form
         // reopening the login window never silently auto-logs back into the previous account.
         bool clearExistingSession = !_appleApi.HasUserToken;
         _appleLoginWindow = new AppleMusicLoginForm(clearExistingSession);
+        _appleLoginWindow.Shown += (_, _) => _appleLoginWindow?.SyncZOrderAbove(Handle, _configStore.Current.AlwaysOnTop);
+        _appleLoginWindow.Activated += (_, _) => _appleLoginWindow?.SyncZOrderAbove(Handle, _configStore.Current.AlwaysOnTop);
         _appleLoginWindow.TokenCaptured += (token, urlStorefront, capturedDevToken) =>
         {
             _ = Task.Run(async () =>
@@ -605,7 +692,7 @@ public sealed class LyricsHostForm : Form
         };
         _appleLoginWindow.FormClosed += (_, _) => _appleLoginWindow = null;
         _appleLoginWindow.Show();
-        _appleLoginWindow.BringToForeground();
+        _appleLoginWindow.BringToForeground(Handle, topMost);
     }
 
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -636,9 +723,11 @@ public sealed class LyricsHostForm : Form
                     {
                         version = AppLogger.AppVersion,
                         repoUrl = UpdateService.RepoUrl,
-                        logsDir = AppLogger.LogsDirectory
+                        logsDir = AppLogger.LogsDirectory,
+                        changelogMarkdown = AppLogger.ReadEmbeddedChangelog()
                     });
                     PostToAllFrontends("update-state", _updateService.LastResult);
+                    PushWindowMetricsToFrontend();
                     var snap = await _smtc.ForceRefreshAsync();
                     PostToAllFrontends("playback", snap);
                     if (_currentLyrics is not null
@@ -702,28 +791,47 @@ public sealed class LyricsHostForm : Form
                     break;
 
                 case "start-resize":
-                    if (!_configStore.Current.ClickThrough && _configStore.Current.LayoutMode == "floating")
+                    if (!_configStore.Current.ClickThrough)
                     {
                         string edge = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("edge", out var eEl)
                             ? eEl.GetString() ?? "" : "";
-                        int ht = edge switch
+                        string lm = _configStore.Current.LayoutMode;
+                        int ht = lm switch
                         {
-                            "n" => Win32Interop.HTTOP,
-                            "s" => Win32Interop.HTBOTTOM,
-                            "w" => Win32Interop.HTLEFT,
-                            "e" => Win32Interop.HTRIGHT,
-                            "nw" => Win32Interop.HTTOPLEFT,
-                            "ne" => Win32Interop.HTTOPRIGHT,
-                            "sw" => Win32Interop.HTBOTTOMLEFT,
-                            "se" => Win32Interop.HTBOTTOMRIGHT,
-                            _ => 0
+                            "dock-left" => edge == "e" ? Win32Interop.HTRIGHT : 0,
+                            "dock-right" => edge == "w" ? Win32Interop.HTLEFT : 0,
+                            _ => edge switch
+                            {
+                                "n" => Win32Interop.HTTOP,
+                                "s" => Win32Interop.HTBOTTOM,
+                                "w" => Win32Interop.HTLEFT,
+                                "e" => Win32Interop.HTRIGHT,
+                                "nw" => Win32Interop.HTTOPLEFT,
+                                "ne" => Win32Interop.HTTOPRIGHT,
+                                "sw" => Win32Interop.HTBOTTOMLEFT,
+                                "se" => Win32Interop.HTBOTTOMRIGHT,
+                                _ => 0
+                            }
                         };
                         if (ht != 0)
                         {
+                            CancelSlideAnimation();
                             Win32Interop.ReleaseCapture();
                             Win32Interop.SendMessage(Handle, Win32Interop.WM_NCLBUTTONDOWN, new IntPtr(ht), IntPtr.Zero);
                             SaveFloatingGeometry();
+                            PushConfigToFrontend();
+                            PushWindowMetricsToFrontend();
                         }
+                    }
+                    break;
+
+                case "set-modal-active":
+                    if (payload.ValueKind == JsonValueKind.Object
+                        && payload.TryGetProperty("active", out var actModal)
+                        && actModal.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    {
+                        _mainWindowModalActive = actModal.GetBoolean();
+                        ApplyEffectiveClickThrough();
                     }
                     break;
 
@@ -1162,11 +1270,18 @@ public sealed class LyricsHostForm : Form
     {
         if (patch.ValueKind != JsonValueKind.Object) return;
         var cfg = _configStore.Current;
+        bool isPreview = patch.TryGetProperty("__preview", out var pv) && pv.ValueKind == JsonValueKind.True;
         bool layoutModeChanged = false;
         bool layoutChanged = false;
         bool backdropChanged = false;
+        bool backdropModeBoundary = false;
         bool topMostChanged = false;
         bool clickThroughChanged = false;
+        bool defaultSourceChanged = false;
+
+        var metrics = Win32Interop.GetMonitorDockMetrics(Handle, cfg.MonitorDeviceName);
+        int maxW50 = Math.Max(260, (int)Math.Floor(metrics.RcMonitor.Width * 0.50));
+        int maxH = Math.Max(240, metrics.RcMonitor.Height);
 
         if (patch.TryGetProperty("layoutMode", out var lm) && lm.GetString() is string lms)
         {
@@ -1174,8 +1289,18 @@ public sealed class LyricsHostForm : Form
         }
         if (patch.TryGetProperty("dockWidthPercent", out var dwp) && dwp.TryGetDouble(out var dwv))
         {
-            cfg.DockWidthPercent = Math.Clamp(dwv, 18.0, 35.0);
+            cfg.DockWidthPercent = Math.Clamp(dwv, 18.0, 50.0);
             if (cfg.LayoutMode != "floating") layoutChanged = true;
+        }
+        if (patch.TryGetProperty("floatingWidth", out var fw) && fw.TryGetInt32(out var fwv))
+        {
+            cfg.FloatingWidth = Math.Clamp(fwv, 260, maxW50);
+            if (cfg.LayoutMode == "floating") layoutChanged = true;
+        }
+        if (patch.TryGetProperty("floatingHeight", out var fh) && fh.TryGetInt32(out var fhv))
+        {
+            cfg.FloatingHeight = Math.Clamp(fhv, 240, maxH);
+            if (cfg.LayoutMode == "floating") layoutChanged = true;
         }
         if (patch.TryGetProperty("alwaysOnTop", out var aot) && aot.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
@@ -1192,7 +1317,9 @@ public sealed class LyricsHostForm : Form
         }
         if (patch.TryGetProperty("backdropStyle", out var bs) && bs.GetString() is string bss)
         {
-            cfg.BackdropStyle = bss; backdropChanged = true;
+            if (cfg.BackdropStyle != bss) backdropModeBoundary = true;
+            cfg.BackdropStyle = bss;
+            backdropChanged = true;
         }
         if (patch.TryGetProperty("useSystemAccent", out var usa) && usa.ValueKind is JsonValueKind.True or JsonValueKind.False)
         {
@@ -1215,6 +1342,8 @@ public sealed class LyricsHostForm : Form
             int clampedStrength = Math.Clamp((int)Math.Round(bsv), 0, 100);
             if (cfg.BlurStrength != clampedStrength)
             {
+                if ((cfg.BlurStrength == 0) != (clampedStrength == 0))
+                    backdropModeBoundary = true;
                 cfg.BlurStrength = clampedStrength;
                 if (cfg.BackdropStyle == "blur") backdropChanged = true;
             }
@@ -1227,6 +1356,15 @@ public sealed class LyricsHostForm : Form
             cfg.FrameRateMode = frmv;
         if (patch.TryGetProperty("autoCheckUpdates", out var acu) && acu.ValueKind is JsonValueKind.True or JsonValueKind.False)
             cfg.AutoCheckUpdates = acu.GetBoolean();
+        if (patch.TryGetProperty("defaultLyricsSource", out var dls) && dls.GetString() is string dlss
+            && dlss is ("apple-api" or "amll-db" or "netease" or "qq" or "lrclib"))
+        {
+            if (!string.Equals(cfg.DefaultLyricsSource, dlss, StringComparison.OrdinalIgnoreCase))
+            {
+                cfg.DefaultLyricsSource = dlss;
+                defaultSourceChanged = true;
+            }
+        }
         if (patch.TryGetProperty("textShadowIntensity", out var tsi) && tsi.TryGetDouble(out var tsiv))
             cfg.TextShadowIntensity = Math.Clamp(tsiv, 0.0, 1.5);
         if (patch.TryGetProperty("fontSize", out var fs) && fs.TryGetInt32(out var fsv))
@@ -1255,14 +1393,42 @@ public sealed class LyricsHostForm : Form
             if (!cfg.AutoCalibrateLatency) _autoCalibrator.StopSession();
         }
 
-        _configStore.Save();
-        if (layoutChanged) ApplyLayoutGeometry(animate: layoutModeChanged);
-        if (backdropChanged) ApplyBackdropAndCorners();
-        if (topMostChanged) Win32Interop.SetTopMost(Handle, cfg.AlwaysOnTop);
-        if (clickThroughChanged) Win32Interop.SetClickThrough(Handle, cfg.ClickThrough);
+        // P0 #2: Decouple live slider preview from disk I/O + rolling backups
+        if (isPreview)
+        {
+            _configSaveDebounce.Stop();
+            _configSaveDebounce.Start();
+        }
+        else
+        {
+            _configSaveDebounce.Stop();
+            _configStore.Save();
+        }
 
-        _tray.SyncState(cfg);
+        if (layoutChanged)
+        {
+            ApplyLayoutGeometry(animate: layoutModeChanged && !isPreview);
+            PushWindowMetricsToFrontend();
+        }
+        if (backdropChanged)
+        {
+            if (backdropModeBoundary || !isPreview)
+                ApplyBackdropAndCornersImmediate(forceReapply: false);
+            else
+                ScheduleThrottledBackdropApply();
+        }
+        if (topMostChanged) SyncTopMostAndChildZOrder();
+        if (clickThroughChanged) ApplyEffectiveClickThrough();
+
+        if (!isPreview) _tray.SyncState(cfg);
         PushConfigToFrontend();
+
+        if (defaultSourceChanged && _smtc.LastSnapshot.HasSession && !string.IsNullOrWhiteSpace(_smtc.LastSnapshot.Title))
+        {
+            _pipeline.ClearManualOverride(_smtc.LastSnapshot.SongKey);
+            _pipeline.InvalidateCache(_smtc.LastSnapshot.SongKey);
+            TriggerLyricsResolution(_smtc.LastSnapshot, forceRefresh: true);
+        }
     }
 
     private void AdjustOffset(int deltaMs, string scope, bool reset)
@@ -1434,37 +1600,91 @@ public sealed class LyricsHostForm : Form
         }, ct);
     }
 
-    // ==================== LAYOUT, DOCKING & CUBIC-BEZIER SLIDE ANIMATION ====================
+    // ==================== LAYOUT, TASKBAR AUTO-HIDE, WIDTH CLAMP & Z-ORDER ====================
+
+    private void OnTaskbarWatchTick(object? sender, EventArgs e)
+    {
+        if (IsDisposed || _cleanedUp || !IsHandleCreated || _applyingLayout || _slideTimer.Enabled) return;
+        try
+        {
+            var cfg = _configStore.Current;
+            var current = Win32Interop.GetMonitorDockMetrics(Handle, cfg.MonitorDeviceName);
+            bool changed = current.IsTaskbarAutoHide != _lastMonitorMetrics.IsTaskbarAutoHide
+                || current.RcMonitor != _lastMonitorMetrics.RcMonitor
+                || current.RcWork != _lastMonitorMetrics.RcWork
+                || current.EffectiveDockRect != _lastMonitorMetrics.EffectiveDockRect;
+            if (changed)
+            {
+                _lastMonitorMetrics = current;
+                if (cfg.LayoutMode != "floating")
+                {
+                    ApplyLayoutGeometry(animate: false);
+                }
+                PushWindowMetricsToFrontend();
+            }
+        }
+        catch { }
+    }
+
+    private void PushWindowMetricsToFrontend()
+    {
+        if (IsDisposed || _cleanedUp || !IsHandleCreated) return;
+        try
+        {
+            var m = Win32Interop.GetMonitorDockMetrics(Handle, _configStore.Current.MonitorDeviceName);
+            int monW = Math.Max(520, m.RcMonitor.Width);
+            int monH = Math.Max(400, m.RcMonitor.Height);
+            int maxW = Math.Max(260, (int)Math.Floor(monW * 0.50));
+            PostToAllFrontends("window-metrics", new
+            {
+                monitorWidthPx = monW,
+                monitorHeightPx = monH,
+                maxWidthPx = maxW,
+                maxHeightPx = monH,
+                currentWidthPx = Width,
+                currentHeightPx = Height,
+                isTaskbarAutoHide = m.IsTaskbarAutoHide
+            });
+        }
+        catch { }
+    }
 
     private void ApplyLayoutGeometry(bool animate = false)
     {
         CancelSlideAnimation();
         var cfg = _configStore.Current;
-        var screen = FindSavedOrPrimaryScreen(cfg.MonitorDeviceName);
-        var work = screen.WorkingArea;
+        var metrics = Win32Interop.GetMonitorDockMetrics(IsHandleCreated ? Handle : IntPtr.Zero, cfg.MonitorDeviceName);
+        _lastMonitorMetrics = metrics;
+
+        var mon = metrics.RcMonitor;
+        var dock = metrics.EffectiveDockRect;
+        int maxW50 = Math.Max(260, (int)Math.Floor(mon.Width * 0.50));
 
         Rectangle target;
         string targetSide;
 
         if (cfg.LayoutMode == "dock-left" || cfg.LayoutMode == "dock-right")
         {
-            double ratio = Math.Clamp(cfg.DockWidthPercent, 18.0, 35.0) / 100.0;
-            int width = Math.Max(260, (int)Math.Round(work.Width * ratio));
-            int height = work.Height;
-            int x = cfg.LayoutMode == "dock-left" ? work.Left : work.Right - width;
-            int y = work.Top;
+            double ratio = Math.Clamp(cfg.DockWidthPercent, 18.0, 50.0) / 100.0;
+            int minW = Math.Max(260, (int)Math.Round(mon.Width * 0.18));
+            int width = Math.Clamp((int)Math.Round(mon.Width * ratio), Math.Min(minW, maxW50), maxW50);
+            int height = Math.Max(240, dock.Height);
+            int x = cfg.LayoutMode == "dock-left" ? dock.Left : dock.Right - width;
+            int y = dock.Top;
             target = new Rectangle(x, y, width, height);
             targetSide = cfg.LayoutMode == "dock-left" ? "left" : "right";
         }
         else
         {
-            int w = Math.Clamp(cfg.FloatingWidth, 260, Math.Max(400, work.Width));
-            int h = Math.Clamp(cfg.FloatingHeight, 240, Math.Max(400, work.Height));
-            int x = Math.Clamp(cfg.FloatingX, work.Left - w + 80, work.Right - 80);
-            int y = Math.Clamp(cfg.FloatingY, work.Top, work.Bottom - 80);
+            int w = Math.Clamp(cfg.FloatingWidth, 260, maxW50);
+            int h = Math.Clamp(cfg.FloatingHeight, 240, Math.Max(240, mon.Height));
+            cfg.FloatingWidth = w;
+            cfg.FloatingHeight = h;
+            int x = Math.Clamp(cfg.FloatingX, mon.Left - w + 80, mon.Right - 80);
+            int y = Math.Clamp(cfg.FloatingY, mon.Top, mon.Bottom - 80);
             target = new Rectangle(x, y, w, h);
             int winCenter = x + w / 2;
-            int monCenter = work.Left + work.Width / 2;
+            int monCenter = mon.Left + mon.Width / 2;
             targetSide = winCenter >= monCenter ? "right" : "left";
         }
 
@@ -1478,7 +1698,7 @@ public sealed class LyricsHostForm : Form
             _applyingLayout = true;
             _slideStartRect = Bounds;
             _slideTargetRect = target;
-            _slideMonCenterX = work.Left + work.Width / 2;
+            _slideMonCenterX = mon.Left + mon.Width / 2;
             _slideTargetSide = targetSide;
             _slideMidpointFlipped = cfg.ScreenSide == targetSide;
             _slideWatch.Restart();
@@ -1489,7 +1709,10 @@ public sealed class LyricsHostForm : Form
         _applyingLayout = true;
         try
         {
-            SetBounds(target.X, target.Y, target.Width, target.Height);
+            if (IsHandleCreated)
+                Win32Interop.SetWindowBoundsPhysical(Handle, target.X, target.Y, target.Width, target.Height);
+            else
+                SetBounds(target.X, target.Y, target.Width, target.Height);
             cfg.ScreenSide = targetSide;
         }
         finally
@@ -1636,10 +1859,25 @@ public sealed class LyricsHostForm : Form
 
     private void ScheduleSaveFloatingGeometry()
     {
-        if (_applyingLayout || _configStore.Current.LayoutMode != "floating" || !Visible || _cleanedUp) return;
-        if (UpdateScreenSideFromBounds())
+        if (_applyingLayout || !Visible || _cleanedUp) return;
+        var cfg = _configStore.Current;
+        if (cfg.LayoutMode == "floating")
         {
-            PushConfigToFrontend();
+            if (UpdateScreenSideFromBounds())
+                PushConfigToFrontend();
+        }
+        else if (IsHandleCreated)
+        {
+            var m = Win32Interop.GetMonitorDockMetrics(Handle, cfg.MonitorDeviceName);
+            if (m.RcMonitor.Width > 0)
+            {
+                double pct = Math.Clamp(Math.Round(Width * 100.0 / m.RcMonitor.Width, 1), 18.0, 50.0);
+                if (Math.Abs(cfg.DockWidthPercent - pct) >= 0.2)
+                {
+                    cfg.DockWidthPercent = pct;
+                    PushConfigToFrontend();
+                }
+            }
         }
         _saveBoundsDebounce.Stop();
         _saveBoundsDebounce.Start();
@@ -1651,16 +1889,23 @@ public sealed class LyricsHostForm : Form
         try
         {
             var cfg = _configStore.Current;
-            var screen = Screen.FromHandle(Handle);
-            cfg.MonitorDeviceName = screen.DeviceName;
+            var metrics = Win32Interop.GetMonitorDockMetrics(Handle, null);
+            cfg.MonitorDeviceName = metrics.DeviceName;
             cfg.LastDpi = (int)Win32Interop.GetDpiForWindow(Handle);
+
+            int maxW50 = Math.Max(260, (int)Math.Floor(metrics.RcMonitor.Width * 0.50));
+            int maxH = Math.Max(240, metrics.RcMonitor.Height);
 
             if (cfg.LayoutMode == "floating")
             {
                 cfg.FloatingX = Left;
                 cfg.FloatingY = Top;
-                cfg.FloatingWidth = Math.Max(260, Width);
-                cfg.FloatingHeight = Math.Max(240, Height);
+                cfg.FloatingWidth = Math.Clamp(Width, 260, maxW50);
+                cfg.FloatingHeight = Math.Clamp(Height, 240, maxH);
+            }
+            else if (metrics.RcMonitor.Width > 0)
+            {
+                cfg.DockWidthPercent = Math.Clamp(Math.Round(Width * 100.0 / metrics.RcMonitor.Width, 1), 18.0, 50.0);
             }
             _configStore.Save();
         }
@@ -1670,17 +1915,66 @@ public sealed class LyricsHostForm : Form
     private void ApplyWindowModes()
     {
         if (!IsHandleCreated || IsDisposed) return;
-        var cfg = _configStore.Current;
-        ApplyBackdropAndCorners();
-        Win32Interop.SetTopMost(Handle, cfg.AlwaysOnTop);
-        Win32Interop.SetClickThrough(Handle, cfg.ClickThrough);
+        ApplyBackdropAndCornersImmediate(forceReapply: false);
+        SyncTopMostAndChildZOrder();
+        ApplyEffectiveClickThrough();
     }
 
-    private void ApplyBackdropAndCorners()
+    private void ApplyEffectiveClickThrough()
     {
         if (!IsHandleCreated || IsDisposed || _cleanedUp) return;
+        // v1.6 (P0 #3): Temporarily suspend OS click-through while any interactive modal is mounted inside main window
+        bool effectiveClickThrough = _configStore.Current.ClickThrough && !_mainWindowModalActive;
+        Win32Interop.SetClickThrough(Handle, effectiveClickThrough);
+    }
+
+    private void SyncTopMostAndChildZOrder()
+    {
+        if (!IsHandleCreated || IsDisposed || _cleanedUp) return;
+        bool topMost = _configStore.Current.AlwaysOnTop;
+        Win32Interop.SetTopMost(Handle, topMost);
+
+        // v1.6 (P0 #7): Auxiliary windows MUST stay strictly above the main lyrics window when TopMost is active
+        if (_settingsWindow is { IsDisposed: false })
+            _settingsWindow.SyncZOrderAbove(Handle, topMost);
+        if (_appleLoginWindow is { IsDisposed: false })
+            _appleLoginWindow.SyncZOrderAbove(Handle, topMost);
+        if (_crashWindow is { IsDisposed: false, IsHandleCreated: true })
+        {
+            _crashWindow.TopMost = topMost;
+            Win32Interop.EnforceWindowAbove(_crashWindow.Handle, Handle, topMost, activate: false);
+        }
+    }
+
+    private void ScheduleThrottledBackdropApply()
+    {
+        if (!IsHandleCreated || IsDisposed || _cleanedUp) return;
+        double elapsedMs = (DateTime.UtcNow - _lastDwmApplyUtc).TotalMilliseconds;
+        if (elapsedMs >= 100.0)
+        {
+            _pendingDwmApply = false;
+            _dwmThrottleTimer.Stop();
+            ApplyBackdropAndCornersImmediate(forceReapply: false);
+        }
+        else
+        {
+            _pendingDwmApply = true;
+            if (!_dwmThrottleTimer.Enabled)
+                _dwmThrottleTimer.Start();
+        }
+    }
+
+    private void ApplyBackdropAndCorners() => ApplyBackdropAndCornersImmediate(forceReapply: false);
+
+    private void ApplyBackdropAndCornersImmediate(bool forceReapply)
+    {
+        if (!IsHandleCreated || IsDisposed || _cleanedUp) return;
+        _dwmThrottleTimer.Stop();
+        _pendingDwmApply = false;
+        _lastDwmApplyUtc = DateTime.UtcNow;
+
         var cfg = _configStore.Current;
-        Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb(), cfg.BlurStrength);
+        Win32Interop.ApplyBackdrop(Handle, cfg.BackdropStyle, cfg.GetEffectiveArgb(), cfg.BlurStrength, forceReapply);
         if (_webView.CoreWebView2 is not null)
         {
             _webView.DefaultBackgroundColor = Color.Transparent;
@@ -1691,7 +1985,7 @@ public sealed class LyricsHostForm : Form
     {
         _configStore.Current.ClickThrough = enable;
         _configStore.Save();
-        Win32Interop.SetClickThrough(Handle, enable);
+        ApplyEffectiveClickThrough();
         _tray.SyncState(_configStore.Current);
         PushConfigToFrontend();
         if (enable)
@@ -1709,7 +2003,7 @@ public sealed class LyricsHostForm : Form
         {
             _configStore.Current.AlwaysOnTop = !_configStore.Current.AlwaysOnTop;
             _configStore.Save();
-            Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
+            SyncTopMostAndChildZOrder();
             _tray.SyncState(_configStore.Current);
             PushConfigToFrontend();
         };
@@ -1719,7 +2013,7 @@ public sealed class LyricsHostForm : Form
             if (Visible)
             {
                 ApplyBackdropAndCorners();
-                Win32Interop.SetTopMost(Handle, _configStore.Current.AlwaysOnTop);
+                SyncTopMostAndChildZOrder();
             }
         };
         _tray.LayoutModeRequested += mode =>
@@ -1788,12 +2082,104 @@ public sealed class LyricsHostForm : Form
         }
         else if (m.Msg == Win32Interop.WM_DISPLAYCHANGE || m.Msg == Win32Interop.WM_SETTINGCHANGE || m.Msg == Win32Interop.WM_DPICHANGED)
         {
-            if (_configStore.Current.LayoutMode != "floating")
+            BeginInvoke(() =>
             {
-                BeginInvoke(() => ApplyLayoutGeometry(animate: false));
-            }
+                if (_configStore.Current.LayoutMode != "floating")
+                    ApplyLayoutGeometry(animate: false);
+                PushWindowMetricsToFrontend();
+            });
         }
-        else if (m.Msg == Win32Interop.WM_NCHITTEST && !_configStore.Current.ClickThrough && _configStore.Current.LayoutMode == "floating")
+        else if (m.Msg == Win32Interop.WM_GETMINMAXINFO && IsHandleCreated)
+        {
+            base.WndProc(ref m);
+            try
+            {
+                var metrics = Win32Interop.GetMonitorDockMetrics(Handle, _configStore.Current.MonitorDeviceName);
+                int maxW50 = Math.Max(260, (int)Math.Floor(metrics.RcMonitor.Width * 0.50));
+                int maxH = Math.Max(240, metrics.RcMonitor.Height);
+                var mmi = Marshal.PtrToStructure<Win32Interop.MINMAXINFO>(m.LParam);
+                mmi.ptMinTrackSize.X = 260;
+                mmi.ptMinTrackSize.Y = 240;
+                mmi.ptMaxTrackSize.X = maxW50;
+                mmi.ptMaxTrackSize.Y = maxH;
+                Marshal.StructureToPtr(mmi, m.LParam, true);
+            }
+            catch { }
+            return;
+        }
+        else if (m.Msg == Win32Interop.WM_SIZING && IsHandleCreated)
+        {
+            try
+            {
+                var cfg = _configStore.Current;
+                var metrics = Win32Interop.GetMonitorDockMetrics(Handle, cfg.MonitorDeviceName);
+                var mon = metrics.RcMonitor;
+                var dock = metrics.EffectiveDockRect;
+                int maxW50 = Math.Max(260, (int)Math.Floor(mon.Width * 0.50));
+                int minDockW = Math.Min(maxW50, Math.Max(260, (int)Math.Round(mon.Width * 0.18)));
+                int edge = m.WParam.ToInt32();
+                var rect = Marshal.PtrToStructure<Win32Interop.RECT>(m.LParam);
+
+                if (cfg.LayoutMode == "dock-left")
+                {
+                    // Anchor strictly to left screen edge and taskbar-adapted height; only right edge resizes width
+                    rect.Left = dock.Left;
+                    rect.Top = dock.Top;
+                    rect.Bottom = dock.Bottom;
+                    int w = Math.Clamp(rect.Right - rect.Left, minDockW, maxW50);
+                    rect.Right = rect.Left + w;
+                }
+                else if (cfg.LayoutMode == "dock-right")
+                {
+                    // Anchor strictly to right screen edge and taskbar-adapted height; only left edge resizes width
+                    rect.Right = dock.Right;
+                    rect.Top = dock.Top;
+                    rect.Bottom = dock.Bottom;
+                    int w = Math.Clamp(rect.Right - rect.Left, minDockW, maxW50);
+                    rect.Left = rect.Right - w;
+                }
+                else
+                {
+                    int w = rect.Right - rect.Left;
+                    int h = rect.Bottom - rect.Top;
+                    if (w > maxW50)
+                    {
+                        if (edge is Win32Interop.WMSZ_LEFT or Win32Interop.WMSZ_TOPLEFT or Win32Interop.WMSZ_BOTTOMLEFT)
+                            rect.Left = rect.Right - maxW50;
+                        else
+                            rect.Right = rect.Left + maxW50;
+                    }
+                    else if (w < 260)
+                    {
+                        if (edge is Win32Interop.WMSZ_LEFT or Win32Interop.WMSZ_TOPLEFT or Win32Interop.WMSZ_BOTTOMLEFT)
+                            rect.Left = rect.Right - 260;
+                        else
+                            rect.Right = rect.Left + 260;
+                    }
+
+                    if (h > mon.Height)
+                    {
+                        if (edge is Win32Interop.WMSZ_TOP or Win32Interop.WMSZ_TOPLEFT or Win32Interop.WMSZ_TOPRIGHT)
+                            rect.Top = rect.Bottom - mon.Height;
+                        else
+                            rect.Bottom = rect.Top + mon.Height;
+                    }
+                    else if (h < 240)
+                    {
+                        if (edge is Win32Interop.WMSZ_TOP or Win32Interop.WMSZ_TOPLEFT or Win32Interop.WMSZ_TOPRIGHT)
+                            rect.Top = rect.Bottom - 240;
+                        else
+                            rect.Bottom = rect.Top + 240;
+                    }
+                }
+
+                Marshal.StructureToPtr(rect, m.LParam, true);
+                m.Result = new IntPtr(1);
+                return;
+            }
+            catch { }
+        }
+        else if (m.Msg == Win32Interop.WM_NCHITTEST && !_configStore.Current.ClickThrough)
         {
             int x = unchecked((short)(m.LParam.ToInt64() & 0xFFFF));
             int y = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
@@ -1802,15 +2188,27 @@ public sealed class LyricsHostForm : Form
             bool right = pt.X >= Width - ResizeBorderPx;
             bool top = pt.Y <= ResizeBorderPx;
             bool bottom = pt.Y >= Height - ResizeBorderPx;
+            string lm = _configStore.Current.LayoutMode;
 
-            if (top && left) { m.Result = new IntPtr(Win32Interop.HTTOPLEFT); return; }
-            if (top && right) { m.Result = new IntPtr(Win32Interop.HTTOPRIGHT); return; }
-            if (bottom && left) { m.Result = new IntPtr(Win32Interop.HTBOTTOMLEFT); return; }
-            if (bottom && right) { m.Result = new IntPtr(Win32Interop.HTBOTTOMRIGHT); return; }
-            if (left) { m.Result = new IntPtr(Win32Interop.HTLEFT); return; }
-            if (right) { m.Result = new IntPtr(Win32Interop.HTRIGHT); return; }
-            if (top) { m.Result = new IntPtr(Win32Interop.HTTOP); return; }
-            if (bottom) { m.Result = new IntPtr(Win32Interop.HTBOTTOM); return; }
+            if (lm == "dock-left")
+            {
+                if (right) { m.Result = new IntPtr(Win32Interop.HTRIGHT); return; }
+            }
+            else if (lm == "dock-right")
+            {
+                if (left) { m.Result = new IntPtr(Win32Interop.HTLEFT); return; }
+            }
+            else
+            {
+                if (top && left) { m.Result = new IntPtr(Win32Interop.HTTOPLEFT); return; }
+                if (top && right) { m.Result = new IntPtr(Win32Interop.HTTOPRIGHT); return; }
+                if (bottom && left) { m.Result = new IntPtr(Win32Interop.HTBOTTOMLEFT); return; }
+                if (bottom && right) { m.Result = new IntPtr(Win32Interop.HTBOTTOMRIGHT); return; }
+                if (left) { m.Result = new IntPtr(Win32Interop.HTLEFT); return; }
+                if (right) { m.Result = new IntPtr(Win32Interop.HTRIGHT); return; }
+                if (top) { m.Result = new IntPtr(Win32Interop.HTTOP); return; }
+                if (bottom) { m.Result = new IntPtr(Win32Interop.HTBOTTOM); return; }
+            }
         }
 
         base.WndProc(ref m);
@@ -1821,10 +2219,15 @@ public sealed class LyricsHostForm : Form
         if (_cleanedUp) return;
         _cleanedUp = true;
         CancelSlideAnimation();
+        try { _taskbarWatchTimer.Stop(); _taskbarWatchTimer.Dispose(); } catch { }
+        try { _dwmThrottleTimer.Stop(); _dwmThrottleTimer.Dispose(); } catch { }
+        try { _configSaveDebounce.Stop(); _configSaveDebounce.Dispose(); } catch { }
         try { _saveBoundsDebounce.Stop(); _saveBoundsDebounce.Dispose(); } catch { }
         try { _slideTimer.Dispose(); } catch { }
         try { SaveFloatingGeometry(); } catch { }
+        try { if (IsHandleCreated) Win32Interop.ClearBackdropCache(Handle); } catch { }
         try { if (_splashForm is { IsDisposed: false }) { _splashForm.Close(); _splashForm.Dispose(); } } catch { }
+        try { if (_crashWindow is { IsDisposed: false }) { _crashWindow.Close(); _crashWindow.Dispose(); } } catch { }
         try { if (_settingsWindow is { IsDisposed: false }) { _settingsWindow.Close(); _settingsWindow.Dispose(); } } catch { }
         try { if (_appleLoginWindow is { IsDisposed: false }) { _appleLoginWindow.Close(); _appleLoginWindow.Dispose(); } } catch { }
         try { _tray.Dispose(); } catch { }

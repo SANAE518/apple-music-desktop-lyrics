@@ -1,8 +1,8 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
-using Windows.UI.ViewManagement;
 
 namespace AppleMusicLyrics.Native;
 
@@ -18,10 +18,24 @@ public static class Win32Interop
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
     public const int WM_ERASEBKGND = 0x0014;
+    public const int WM_GETMINMAXINFO = 0x0024;
+    public const int WM_SIZING = 0x0214;
     public const int WM_DPICHANGED = 0x02E0;
     public const int WM_DISPLAYCHANGE = 0x007E;
     public const int WM_SETTINGCHANGE = 0x001A;
     public const int WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
+
+    public const int WMSZ_LEFT = 1;
+    public const int WMSZ_RIGHT = 2;
+    public const int WMSZ_TOP = 3;
+    public const int WMSZ_TOPLEFT = 4;
+    public const int WMSZ_TOPRIGHT = 5;
+    public const int WMSZ_BOTTOM = 6;
+    public const int WMSZ_BOTTOMLEFT = 7;
+    public const int WMSZ_BOTTOMRIGHT = 8;
+
+    public const uint ABM_GETSTATE = 0x00000004;
+    public const uint ABS_AUTOHIDE = 0x00000001;
 
     public const int HTCAPTION = 2;
     public const int HTLEFT = 10;
@@ -38,6 +52,7 @@ public static class Win32Interop
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
+    public const uint SWP_SHOWWINDOW = 0x0040;
 
     public const uint RDW_INVALIDATE = 0x0001;
     public const uint RDW_ERASE = 0x0004;
@@ -78,7 +93,7 @@ public static class Win32Interop
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RECT
+    public struct RECT : IEquatable<RECT>
     {
         public int Left;
         public int Top;
@@ -86,7 +101,62 @@ public static class Win32Interop
         public int Bottom;
         public int Width => Right - Left;
         public int Height => Bottom - Top;
+
+        public bool Equals(RECT other)
+            => Left == other.Left && Top == other.Top && Right == other.Right && Bottom == other.Bottom;
+
+        public override bool Equals(object? obj) => obj is RECT other && Equals(other);
+        public override int GetHashCode() => HashCode.Combine(Left, Top, Right, Bottom);
+        public static bool operator ==(RECT a, RECT b) => a.Equals(b);
+        public static bool operator !=(RECT a, RECT b) => !a.Equals(b);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct APPBARDATA
+    {
+        public int cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
+
+    public readonly record struct MonitorDockMetrics(
+        RECT RcMonitor,
+        RECT RcWork,
+        RECT EffectiveDockRect,
+        bool IsTaskbarAutoHide,
+        string DeviceName
+    );
+
+    private readonly record struct DwmAppliedState(
+        bool FrameInitialized,
+        AccentState State,
+        uint Flags,
+        uint Abgr
+    );
+
+    private static readonly ConcurrentDictionary<IntPtr, DwmAppliedState> DwmCache = new();
+
+    public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct MONITORINFOEX
@@ -153,6 +223,12 @@ public static class Win32Interop
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [DllImport("shell32.dll")]
+    public static extern IntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
 
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -268,18 +344,11 @@ public static class Win32Interop
     }
 
     /// <summary>
-    /// Reads the live Windows system accent color as "#RRGGBB" via WinRT UISettings (with DWM registry fallback).
+    /// v1.6 (P0 #4): Reads live Windows system accent color purely from Win32 DWM Registry
+    /// without allocating any transient WinRT UISettings RCW objects (zero GC finalizer churn!).
     /// </summary>
     public static string GetWindowsAccentColorHex()
     {
-        try
-        {
-            var ui = new UISettings();
-            var c = ui.GetColorValue(UIColorType.Accent);
-            return $"#{c.R:X2}{c.G:X2}{c.B:X2}";
-        }
-        catch { }
-
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
@@ -290,6 +359,13 @@ public static class Win32Interop
                 byte b = (byte)((abgr >> 16) & 0xFF);
                 return $"#{r:X2}{g:X2}{b:X2}";
             }
+            if (key?.GetValue("ColorizationColor") is int argb)
+            {
+                byte r = (byte)((argb >> 16) & 0xFF);
+                byte g = (byte)((argb >> 8) & 0xFF);
+                byte b = (byte)(argb & 0xFF);
+                return $"#{r:X2}{g:X2}{b:X2}";
+            }
         }
         catch { }
 
@@ -297,9 +373,9 @@ public static class Win32Interop
     }
 
     /// <summary>
-    /// v1.3 Independent Settings Window frameless rounded frame:
-    ///   - Enables Windows 11 native rounded corners (DWMWCP_ROUND) exclusively for the standalone settings window.
-    ///   - Applies immersive dark mode and clears the default bright DWM outline so the CSS 1px inner stroke stays crisp.
+    /// Independent Settings / Auxiliary Window frameless rounded frame:
+    ///   - Enables Windows 11 native rounded corners (DWMWCP_ROUND) exclusively for settings/dialog windows.
+    ///   - Applies immersive dark mode and clears the default bright DWM outline.
     ///   - NEVER used by the main lyrics overlay, which strictly enforces DWMWCP_DONOTROUND in ApplyBackdrop.
     /// </summary>
     public static void ApplySettingsWindowFrame(IntPtr hwnd)
@@ -319,112 +395,147 @@ public static class Win32Interop
         catch { }
     }
 
+    public static void ClearBackdropCache(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero)
+            DwmCache.TryRemove(hwnd, out _);
+    }
+
     /// <summary>
-    /// v1.2 Backdrop Engine:
+    /// v1.6 Backdrop Engine (P0 #1 + P0 #2):
     ///   - Strictly enforces 90° square corners (DWMWCP_DONOTROUND) & zero DWM border across all 5 states.
-    ///   - Fixes Windows 11 22H2+ "Blur" solid-black bug by clearing conflicting flags and using supported
-    ///     low-alpha ACCENT_ENABLE_ACRYLICBLURBEHIND (clean transparent Gaussian blur revealing desktop wallpaper)
-    ///     instead of deprecated ACCENT_ENABLE_BLURBEHIND which black-screens under Win11 DWM + WebView2.
-    ///   - Explicitly flushes DWM material to ACCENT_DISABLED in Clear / Normal / Opaque modes.
+    ///   - P0 #1: When style == "blur" and blurStrengthPercent == 0 (0% clear mode), explicitly UNLOADS
+    ///     system-level DWM blur (ACCENT_DISABLED + DWMSBT_NONE) so bright webpages behind never turn into
+    ///     a milky blue-grey veil! Re-attaches DWM blur strictly when blurStrengthPercent > 0.
+    ///   - P0 #2: Caches last DWM (AccentState, Flags, Abgr) per HWND to skip redundant Win32 calls,
+    ///     avoids clear-then-reapply stutter on slider drags, and eliminates blocking DwmFlush() on live preview.
     /// </summary>
-    public static void ApplyBackdrop(IntPtr hwnd, string style, string argbHex, int blurStrengthPercent = 50)
+    public static void ApplyBackdrop(
+        IntPtr hwnd,
+        string style,
+        string argbHex,
+        int blurStrengthPercent = 50,
+        bool forceReapply = false)
     {
         if (hwnd == IntPtr.Zero) return;
 
         try
         {
-            int noRound = DWMWCP_DONOTROUND;
-            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref noRound, sizeof(int));
-
-            uint noBorder = DWMWA_COLOR_NONE;
-            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
-
-            int dark = 1;
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-
-            // Clear any conflicting Win11 system backdrop flag first
-            int backdropNone = DWMSBT_NONE;
-            DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
-
-            // Clear previous accent state cleanly before transitioning
-            SetAccentPolicy(hwnd, new AccentPolicy
-            {
-                AccentState = AccentState.ACCENT_DISABLED,
-                AccentFlags = 0,
-                GradientColor = 0,
-                AnimationId = 0
-            });
-
-            var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-            DwmExtendFrameIntoClientArea(hwnd, ref margins);
-
             var (a, r, g, b) = ParseArgbHex(argbHex);
             bool isWin11 = Environment.OSVersion.Version.Build >= 22000;
             int strength = Math.Clamp(blurStrengthPercent, 0, 100);
 
+            AccentState targetState = AccentState.ACCENT_DISABLED;
+            uint targetFlags = 0;
+            uint targetAbgr = 0;
+
             if (style == "blur")
             {
-                if (strength <= 4)
+                if (strength <= 0)
                 {
-                    // 0% strength: clear wallpaper transparency with zero Gaussian blur
-                    byte clearAlpha = (byte)Math.Clamp((int)Math.Round(a * 0.08), 1, 24);
-                    SetAccentPolicy(hwnd, new AccentPolicy
-                    {
-                        AccentState = AccentState.ACCENT_ENABLE_TRANSPARENTGRADIENT,
-                        AccentFlags = 0,
-                        GradientColor = ToAbgr(clearAlpha, r, g, b),
-                        AnimationId = 0
-                    });
+                    // P0 #1: 0% clear mode MUST completely unload DWM blur (ACCENT_DISABLED + DWMSBT_NONE)
+                    targetState = AccentState.ACCENT_DISABLED;
+                    targetFlags = 0;
+                    targetAbgr = 0;
                 }
                 else if (isWin11)
                 {
-                    // On Win11 22H2+, legacy ACCENT_ENABLE_BLURBEHIND renders opaque black with WebView2!
-                    // Using ACCENT_ENABLE_ACRYLICBLURBEHIND with AccentFlags=0 yields real-time wallpaper
-                    // Gaussian blur. BlurStrength anchors 50% to the classic airy blur and smoothly deepens
-                    // the frosted veil up to 100% (+135 alpha), or thins it toward clear glass near 0%.
                     double baseAlpha = Math.Max(2.0, a * 0.55);
                     double strengthFactor = strength <= 50
                         ? 0.08 + (strength / 50.0) * 0.92
                         : 1.0 + ((strength - 50) / 50.0) * (135.0 / baseAlpha);
                     byte blurAlpha = (byte)Math.Clamp((int)Math.Round(baseAlpha * strengthFactor), 1, 235);
-                    SetAccentPolicy(hwnd, new AccentPolicy
-                    {
-                        AccentState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                        AccentFlags = 0,
-                        GradientColor = ToAbgr(blurAlpha, r, g, b),
-                        AnimationId = 0
-                    });
+                    targetState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND;
+                    targetFlags = 0;
+                    targetAbgr = ToAbgr(blurAlpha, r, g, b);
                 }
                 else
                 {
                     double s = strength / 100.0;
                     byte blurAlpha = (byte)Math.Clamp((int)Math.Round(Math.Max(1.0, (double)a) * (0.25 + s * 0.9)), 1, 235);
-                    SetAccentPolicy(hwnd, new AccentPolicy
-                    {
-                        AccentState = AccentState.ACCENT_ENABLE_BLURBEHIND,
-                        AccentFlags = 0,
-                        GradientColor = ToAbgr(blurAlpha, r, g, b),
-                        AnimationId = 0
-                    });
+                    targetState = AccentState.ACCENT_ENABLE_BLURBEHIND;
+                    targetFlags = 0;
+                    targetAbgr = ToAbgr(blurAlpha, r, g, b);
                 }
             }
             else if (style == "acrylic")
             {
-                // Richer frosted acrylic tint (distinct from lightweight transparent Blur)
                 byte acrylicAlpha = Math.Max((byte)18, a);
+                targetState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND;
+                targetFlags = 2;
+                targetAbgr = ToAbgr(acrylicAlpha, r, g, b);
+            }
+
+            bool hasPrev = DwmCache.TryGetValue(hwnd, out var prev);
+            if (!forceReapply
+                && hasPrev
+                && prev.FrameInitialized
+                && prev.State == targetState
+                && prev.Flags == targetFlags
+                && prev.Abgr == targetAbgr)
+            {
+                return;
+            }
+
+            bool needFrameInit = forceReapply || !hasPrev || !prev.FrameInitialized;
+            bool stateTransition = needFrameInit || prev.State != targetState || prev.Flags != targetFlags;
+
+            if (needFrameInit)
+            {
+                int noRound = DWMWCP_DONOTROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref noRound, sizeof(int));
+
+                uint noBorder = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref noBorder, sizeof(uint));
+
+                int dark = 1;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+                int backdropNone = DWMSBT_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
+
+                var margins = new MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                DwmExtendFrameIntoClientArea(hwnd, ref margins);
+            }
+            else if (targetState == AccentState.ACCENT_DISABLED && prev.State != AccentState.ACCENT_DISABLED)
+            {
+                // Explicitly flush Win11 system backdrop attribute to DWMSBT_NONE when unloading blur/acrylic
+                int backdropNone = DWMSBT_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdropNone, sizeof(int));
+            }
+
+            // Only emit intermediate ACCENT_DISABLED when switching between two DIFFERENT active accent modes
+            if (hasPrev
+                && prev.State != AccentState.ACCENT_DISABLED
+                && targetState != AccentState.ACCENT_DISABLED
+                && (prev.State != targetState || prev.Flags != targetFlags))
+            {
                 SetAccentPolicy(hwnd, new AccentPolicy
                 {
-                    AccentState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND,
-                    AccentFlags = 2,
-                    GradientColor = ToAbgr(acrylicAlpha, r, g, b),
+                    AccentState = AccentState.ACCENT_DISABLED,
+                    AccentFlags = 0,
+                    GradientColor = 0,
                     AnimationId = 0
                 });
             }
 
-            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-            DwmFlush();
+            SetAccentPolicy(hwnd, new AccentPolicy
+            {
+                AccentState = targetState,
+                AccentFlags = targetFlags,
+                GradientColor = targetAbgr,
+                AnimationId = 0
+            });
+
+            DwmCache[hwnd] = new DwmAppliedState(true, targetState, targetFlags, targetAbgr);
+
+            // Only force frame/window redraw when the underlying DWM mode transitions (not during smooth alpha drag)
+            if (stateTransition)
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+            }
         }
         catch { }
     }
@@ -584,6 +695,115 @@ public static class Win32Interop
         {
             SetWindowPos(hwnd, topMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// v1.6 (P0 #7): Ensures child/auxiliary windows (Settings, Login, Crash dialog) always sit
+    /// strictly ABOVE the main lyrics window in TopMost Z-order, and drop back to normal Z-order
+    /// when AlwaysOnTop is disabled.
+    /// </summary>
+    public static void EnforceWindowAbove(IntPtr topHwnd, IntPtr belowHwnd, bool topMost, bool activate = false)
+    {
+        if (topHwnd == IntPtr.Zero) return;
+        try
+        {
+            if (topMost)
+            {
+                uint topFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (activate ? 0 : SWP_NOACTIVATE);
+                SetWindowPos(topHwnd, HWND_TOPMOST, 0, 0, 0, 0, topFlags);
+                if (belowHwnd != IntPtr.Zero && belowHwnd != topHwnd)
+                {
+                    // Place main lyrics window directly behind the top auxiliary window inside the topmost band
+                    SetWindowPos(belowHwnd, topHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+            else
+            {
+                SetWindowPos(topHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// v1.6 (P0 #5): Dual-source taskbar auto-hide check via SHAppBarMessage(ABM_GETSTATE).
+    /// </summary>
+    public static bool IsTaskbarAutoHide()
+    {
+        try
+        {
+            var abd = new APPBARDATA { cbSize = Marshal.SizeOf<APPBARDATA>() };
+            IntPtr state = SHAppBarMessage(ABM_GETSTATE, ref abd);
+            return ((uint)state.ToInt64() & ABS_AUTOHIDE) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// v1.6 (P0 #5): Unified physical-pixel monitor & taskbar dock metrics combining
+    /// SHAppBarMessage(ABM_GETSTATE) with GetMonitorInfoW(rcWork / rcMonitor).
+    /// </summary>
+    public static MonitorDockMetrics GetMonitorDockMetrics(IntPtr hwnd, string? preferredDeviceName = null)
+    {
+        bool autoHide = IsTaskbarAutoHide();
+        MONITORINFOEX chosen = default;
+        bool found = false;
+
+        if (!string.IsNullOrWhiteSpace(preferredDeviceName))
+        {
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr _, ref RECT _, IntPtr _) =>
+            {
+                var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+                if (GetMonitorInfo(hMon, ref mi)
+                    && string.Equals(mi.szDevice, preferredDeviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    chosen = mi;
+                    found = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        if (!found)
+        {
+            IntPtr hMon = hwnd != IntPtr.Zero
+                ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                : MonitorFromWindow(IntPtr.Zero, 1); // MONITOR_DEFAULTTOPRIMARY
+            var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
+            if (GetMonitorInfo(hMon, ref mi))
+            {
+                chosen = mi;
+                found = true;
+            }
+        }
+
+        if (!found)
+        {
+            var scr = System.Windows.Forms.Screen.PrimaryScreen ?? System.Windows.Forms.Screen.AllScreens[0];
+            var monRect = new RECT { Left = scr.Bounds.Left, Top = scr.Bounds.Top, Right = scr.Bounds.Right, Bottom = scr.Bounds.Bottom };
+            var workRect = new RECT { Left = scr.WorkingArea.Left, Top = scr.WorkingArea.Top, Right = scr.WorkingArea.Right, Bottom = scr.WorkingArea.Bottom };
+            bool workSmaller = workRect.Height < monRect.Height || workRect.Width < monRect.Width;
+            RECT eff = (!autoHide && workSmaller) ? workRect : monRect;
+            return new MonitorDockMetrics(monRect, workRect, eff, autoHide, scr.DeviceName);
+        }
+
+        bool hasVisibleTaskbar = !autoHide && (chosen.rcWork.Height < chosen.rcMonitor.Height || chosen.rcWork.Width < chosen.rcMonitor.Width);
+        RECT effectiveDock = hasVisibleTaskbar ? chosen.rcWork : chosen.rcMonitor;
+        return new MonitorDockMetrics(chosen.rcMonitor, chosen.rcWork, effectiveDock, autoHide, chosen.szDevice ?? string.Empty);
+    }
+
+    public static void SetWindowBoundsPhysical(IntPtr hwnd, int x, int y, int width, int height)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try
+        {
+            SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         catch { }
     }

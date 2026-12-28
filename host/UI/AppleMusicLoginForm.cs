@@ -446,15 +446,31 @@ public sealed partial class AppleMusicLoginForm : Form
         return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
     }
 
-    public void BringToForeground()
+    public void BringToForeground(IntPtr lyricsHwnd = default, bool matchTopMost = false)
     {
         try
         {
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
             if (!Visible) Show();
+            TopMost = matchTopMost;
+            if (IsHandleCreated)
+            {
+                Win32Interop.EnforceWindowAbove(Handle, lyricsHwnd, matchTopMost, activate: true);
+            }
             BringToFront();
             Activate();
+        }
+        catch { }
+    }
+
+    public void SyncZOrderAbove(IntPtr lyricsHwnd, bool matchTopMost)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            TopMost = matchTopMost;
+            Win32Interop.EnforceWindowAbove(Handle, lyricsHwnd, matchTopMost, activate: false);
         }
         catch { }
     }

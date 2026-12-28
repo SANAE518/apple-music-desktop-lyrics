@@ -128,13 +128,15 @@ public sealed class ConfigStore
         }
 
         cfg.CornerRadius = 0;
-        cfg.DockWidthPercent = Math.Clamp(cfg.DockWidthPercent, 18.0, 35.0);
+        cfg.DockWidthPercent = Math.Clamp(cfg.DockWidthPercent, 18.0, 50.0);
         cfg.FloatingWidth = Math.Max(260, cfg.FloatingWidth);
         cfg.FloatingHeight = Math.Max(240, cfg.FloatingHeight);
         cfg.FontSize = Math.Clamp(cfg.FontSize, 16, 42);
         cfg.TextShadowIntensity = Math.Clamp(cfg.TextShadowIntensity, 0.0, 1.5);
         cfg.BlurStrength = Math.Clamp(cfg.BlurStrength, 0, 100);
         cfg.GlobalOffsetMs = Math.Clamp(cfg.GlobalOffsetMs, -3000, 3000);
+        if (cfg.DefaultLyricsSource is not ("apple-api" or "amll-db" or "netease" or "qq" or "lrclib"))
+            cfg.DefaultLyricsSource = "apple-api";
         if (cfg.AnimationMode != "fluid" && cfg.AnimationMode != "smooth")
             cfg.AnimationMode = "fluid";
         if (cfg.FrameRateMode != 60 && cfg.FrameRateMode != 120)

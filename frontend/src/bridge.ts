@@ -9,6 +9,7 @@ import type {
   PlaybackSnapshot,
   SettingsWindowState,
   UpdateStateInfo,
+  WindowMetricsInfo,
 } from './types';
 
 declare global {
@@ -35,6 +36,7 @@ export type HostMessage =
   | { type: 'settings-window-state'; payload: SettingsWindowState }
   | { type: 'main-window-revealed'; payload: { revealedAtUnixMs: number } }
   | { type: 'app-meta'; payload: AppMetaInfo }
+  | { type: 'window-metrics'; payload: WindowMetricsInfo }
   | { type: 'update-state'; payload: UpdateStateInfo }
   | { type: 'pending-crash-report'; payload: CrashReportInfo | null }
   | { type: 'crash-report-saved'; payload: CrashReportInfo }
